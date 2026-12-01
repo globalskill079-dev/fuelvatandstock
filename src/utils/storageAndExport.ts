@@ -1,7 +1,14 @@
 import * as XLSX from 'xlsx';
 import { Company, SalesRecord, PurchaseRecord, HighValueRecord, FuelType } from '../types';
 import { calculateVatBreakdown, calculateStationStockFlows, calculateStationVatSummary, formatRs, formatLiters } from './vatAndStockCalculations';
-import { mapAdDateToBs, mapBsDateToAd } from './nepalCalendar';
+import {
+  mapAdDateToBs,
+  mapBsDateToAd,
+  doesRecordMatchFiscalYear,
+  getRecordFiscalStartYear,
+  formatFiscalYearLabel,
+  parseFiscalYearStartBsYear,
+} from './nepalCalendar';
 import { getAuthenticNocPurchases, AUTHENTIC_NOC_FY2083_PURCHASES } from './realNocPurchases';
 
 const COMPANIES_STORAGE_KEY = 'autovat_nepal_user_pumps_v2';
@@ -9,6 +16,9 @@ const SALES_STORAGE_KEY = 'autovat_nepal_user_sales_v2';
 const PURCHASES_STORAGE_KEY = 'autovat_nepal_user_purchases_v2';
 const ACTIVE_STATION_STORAGE_KEY = 'autovat_nepal_user_active_station_v2';
 const ACTIVE_FY_STORAGE_KEY = 'autovat_nepal_user_active_fy_v2';
+const NOC_SYNC_TIMESTAMPS_KEY = 'autovat_nepal_noc_last_sync_v1';
+
+export const NOC_BACKGROUND_SYNC_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
 
 // Authentic Petrol Pump Datasets pulled directly from https://pumpvat-stock.ai.studio/
 export const PUMP_VAT_STOCK_COMPANIES: Company[] = [
@@ -25,7 +35,7 @@ export const PUMP_VAT_STOCK_COMPANIES: Company[] = [
     portalUrl: 'eservice.nepaloil.org.np',
     softwareLinked: true,
     softwareType: 'SPAS ERP',
-    softwareHostUrl: 'http://spas.taradigitalsolution.com.np:1176/phatkeshworioilstoreui',
+    softwareHostUrl: 'http://spas.taradigitalsolution.com.np:1176/phatkeshworioilstoreui/ft/irdcompliance/salesvatregister',
     softwareUsername: 'admin',
     softwarePassword: 'admin',
     isActive: true,
@@ -511,7 +521,18 @@ export function loadStoredCompanies(): Company[] {
       if (Array.isArray(parsed) && parsed.length > 0) {
         // If stored companies lack portal passwords from the remote pull, merge credentials
         const hasCredentials = parsed.some((c: Company) => c.portalPassword && c.portalPassword.length > 0);
-        if (hasCredentials) return parsed;
+        if (hasCredentials) {
+          return parsed.map((c: Company) =>
+            c.id === 'co-1' &&
+            c.softwareHostUrl === 'http://spas.taradigitalsolution.com.np:1176/phatkeshworioilstoreui'
+              ? {
+                  ...c,
+                  softwareHostUrl:
+                    'http://spas.taradigitalsolution.com.np:1176/phatkeshworioilstoreui/ft/irdcompliance/salesvatregister',
+                }
+              : c
+          );
+        }
       }
     }
   } catch (err) {
@@ -533,7 +554,13 @@ export function loadStoredSales(): SalesRecord[] {
     const raw = localStorage.getItem(SALES_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        const { records: enriched, updatedCount } = enrichSalesReturnOriginalRefs(parsed);
+        if (updatedCount > 0) {
+          saveStoredSales(enriched);
+        }
+        return enriched;
+      }
     }
   } catch (err) {
     console.error('Failed to load sales from localStorage:', err);
@@ -549,16 +576,369 @@ export function saveStoredSales(records: SalesRecord[]): void {
   }
 }
 
+export function normalizePurchaseFuelKey(product?: string, productDetail?: string): string {
+  const raw = `${product || ''} ${product === 'Other' ? productDetail || '' : ''}`
+    .trim()
+    .toUpperCase()
+    .replace(/\./g, '');
+  if (raw.includes('DIESEL') || /\bHSD\b/.test(raw)) return 'diesel';
+  if (raw.includes('PETROL') || raw === 'MS' || /\bMS\b/.test(raw)) return 'petrol';
+  if (raw.includes('SPEED')) return 'speed';
+  if (raw.includes('LUBE') || raw.includes('LUBRICANT')) return 'lubricants';
+  if (raw.includes('BIKE')) return 'bike';
+  return 'other';
+}
+
+export function normalizePurchaseAdDate(record: Pick<PurchaseRecord, 'date' | 'nepaliDate'>): string {
+  const rawDate = toAsciiDigits(String(record.date || '').trim());
+  const rawBs = toAsciiDigits(String(record.nepaliDate || '').trim());
+
+  const tryParseIsoOrDmy = (val: string): string => {
+    if (!val) return '';
+    const datePart = val.split(/[T\s]/)[0];
+    const ymd = datePart.match(/^(\d{4})[./-](\d{1,2})[./-](\d{1,2})$/);
+    if (ymd) {
+      const y = parseInt(ymd[1], 10);
+      const m = String(parseInt(ymd[2], 10) || 1).padStart(2, '0');
+      const d = String(parseInt(ymd[3], 10) || 1).padStart(2, '0');
+      if (y >= 2070) return mapBsDateToAd(`${y}.${m}.${d}`);
+      if (y >= 1990 && y < 2070) return `${y}-${m}-${d}`;
+    }
+    const dmy = datePart.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$/);
+    if (dmy) {
+      const p0 = parseInt(dmy[1], 10) || 1;
+      const p1 = parseInt(dmy[2], 10) || 1;
+      const y = parseInt(dmy[3], 10);
+      const monthNum = p1 > 12 ? p0 : p1;
+      const dayNum = p1 > 12 ? p1 : p0;
+      const m = String(monthNum).padStart(2, '0');
+      const d = String(dayNum).padStart(2, '0');
+      if (y >= 2070) return mapBsDateToAd(`${y}.${m}.${d}`);
+      if (y >= 1990 && y < 2070) return `${y}-${m}-${d}`;
+    }
+    return '';
+  };
+
+  return tryParseIsoOrDmy(rawDate) || tryParseIsoOrDmy(rawBs) || rawDate || rawBs;
+}
+
+export function getCanonicalPurchaseKey(p: PurchaseRecord): string {
+  const station = (p.stationId || '').trim();
+  const fyStart = getRecordFiscalStartYear(p) || parseFiscalYearStartBsYear(p.fiscalYear);
+  const fyKey = fyStart ? String(fyStart) : (p.fiscalYear || '').trim();
+  const adDate = normalizePurchaseAdDate(p);
+  const fuel = normalizePurchaseFuelKey(p.product, p.productDetail);
+  const qtyScaled = Math.round(Math.abs(Number(p.quantityL) || 0) * 100);
+  const isReturn = Boolean(p.isDebitNote || p.taxableAmount < 0);
+  const otherAmountSuffix = fuel === 'other' ? `|${Math.round(Math.abs(Number(p.taxableAmount) || 0))}` : '';
+  return `${station}|${fyKey}|${adDate}|${fuel}|${qtyScaled}${isReturn ? '|DN' : ''}${otherAmountSuffix}`;
+}
+
+let cachedNocAuthenticDateCounts: Map<string, number> | null = null;
+function getNocAuthenticDateFuelCounts(): Map<string, number> {
+  if (!cachedNocAuthenticDateCounts) {
+    const counts = new Map<string, number>();
+    for (const r of AUTHENTIC_NOC_FY2083_PURCHASES) {
+      const adDate = normalizePurchaseAdDate(r);
+      const fuel = normalizePurchaseFuelKey(r.product, r.productDetail);
+      const qtyScaled = Math.round(Math.abs(Number(r.quantityL) || 0) * 100);
+      const otherSuffix = fuel === 'other' ? `|${Math.round(Math.abs(Number(r.taxableAmount) || 0))}` : '';
+      const k = `${adDate}|${fuel}|${qtyScaled}${otherSuffix}`;
+      counts.set(k, (counts.get(k) || 0) + 1);
+    }
+    cachedNocAuthenticDateCounts = counts;
+  }
+  return cachedNocAuthenticDateCounts;
+}
+
+function getPurchaseOriginBatchKey(p: PurchaseRecord, fallbackIdx: number): string {
+  const id = String(p.id || '').trim();
+  if (id.startsWith('noc-real-')) return 'noc-real';
+  // New stable occurrence-indexed live ID: noc-live-YYYY-MM-DD-product-qty-occ
+  if (/^noc-live-\d{4}-\d{2}-\d{2}-[a-z]+-\d+-\d+$/.test(id)) {
+    const parts = id.split('-');
+    const lastSegment = parts[parts.length - 1];
+    // Old unstable IDs had taxableCents (5+ digits) right before -idx; new IDs have qty then small occ (1..99)
+    const secondLast = parts[parts.length - 2];
+    if (Number(lastSegment) <= 50 && Number(secondLast) <= 500000) {
+      return 'noc-live-batch';
+    }
+    return `noc-live-single-${fallbackIdx}`;
+  }
+  if (id.startsWith('noc-live-')) return `noc-live-single-${fallbackIdx}`;
+  const purTsMatch = id.match(/^pur-(\d{10,})-/);
+  if (purTsMatch) {
+    // Group rows imported from the same spreadsheet upload (within 10s window)
+    return `excel-batch-${Math.floor(Number(purTsMatch[1]) / 10000)}`;
+  }
+  return `single-${id || fallbackIdx}`;
+}
+
+function repairNocRecordVatAndGross(p: PurchaseRecord): { record: PurchaseRecord; changed: boolean } {
+  const isNoc =
+    p.source === 'portal_sync' ||
+    String(p.id || '').startsWith('noc-') ||
+    (p.supplier || '').toLowerCase().includes('nepal oil corporation');
+  if (!isNoc || p.taxableAmount <= 0) {
+    return { record: p, changed: false };
+  }
+  const expectedVat = Number((p.taxableAmount * 0.13).toFixed(2));
+  const needsVatFix = Math.abs((p.vatAmount || 0) - expectedVat) > 1;
+  const nextVat = needsVatFix ? expectedVat : p.vatAmount;
+  const expectedGross = Number((p.taxableAmount + nextVat).toFixed(2));
+  const needsGrossFix = Math.abs((p.grossPurchase || 0) - expectedGross) > 1;
+  if (!needsVatFix && !needsGrossFix) {
+    return { record: p, changed: false };
+  }
+  return {
+    record: {
+      ...p,
+      vatAmount: nextVat,
+      grossPurchase: expectedGross,
+    },
+    changed: true,
+  };
+}
+
+/**
+ * Removes duplicate purchase records that share the same station, fiscal year, date,
+ * canonical fuel type (MS/Petrol, HSD/Diesel, etc.), and quantity while preserving
+ * legitimate multi-tanker deliveries on the same date, and repairs NOC split-tanker VAT/Gross.
+ */
+export function deduplicateStoredPurchases(records: PurchaseRecord[]): {
+  records: PurchaseRecord[];
+  removedCount: number;
+  repairedCount?: number;
+} {
+  if (!records || records.length === 0) {
+    return { records: records || [], removedCount: 0, repairedCount: 0 };
+  }
+
+  let repairedCount = 0;
+  const nocCounts = getNocAuthenticDateFuelCounts();
+  const todayAd = getNepalTodayAdIso();
+
+  // Pass 0: Repair inflated NOC split-tanker VAT/Gross and filter out old swapped-date noc-live ghost records
+  const cleaned: PurchaseRecord[] = [];
+  for (const rawItem of records) {
+    if (!rawItem) continue;
+    const { record: item, changed } = repairNocRecordVatAndGross(rawItem);
+    if (changed) repairedCount++;
+
+    const id = String(item.id || '');
+    const station = (item.stationId || '').trim();
+    const fyStart = getRecordFiscalStartYear(item) || parseFiscalYearStartBsYear(item.fiscalYear);
+    if (id.startsWith('noc-live-') && (station === 'co-1' || station === '1') && fyStart === 2083) {
+      const adDate = normalizePurchaseAdDate(item);
+      // Drop future-dated swapped ghosts (e.g. 11/12/2026 misparsed as 2026-12-11)
+      if (adDate && adDate > todayAd) {
+        continue;
+      }
+      // Drop pre-2026-11-09 swapped-date ghosts not present in verified 130 NOC rows (e.g. 11/9/2026 -> 2026-09-11)
+      if (adDate && adDate <= '2026-11-09') {
+        const fuel = normalizePurchaseFuelKey(item.product, item.productDetail);
+        const qtyScaled = Math.round(Math.abs(Number(item.quantityL) || 0) * 100);
+        const otherSuffix = fuel === 'other' ? `|${Math.round(Math.abs(Number(item.taxableAmount) || 0))}` : '';
+        const nocKey = `${adDate}|${fuel}|${qtyScaled}${otherSuffix}`;
+        if ((nocCounts.get(nocKey) || 0) === 0) {
+          continue;
+        }
+      }
+    }
+
+    cleaned.push(item);
+  }
+
+  // Pass 1: Collapse exact ID duplicates
+  const seenIds = new Set<string>();
+  const idDeduped: PurchaseRecord[] = [];
+  for (const item of cleaned) {
+    const idKey = item?.id ? `${item.stationId || ''}|${item.fiscalYear || ''}|${item.id}` : '';
+    if (idKey && seenIds.has(idKey)) continue;
+    if (idKey) seenIds.add(idKey);
+    idDeduped.push(item);
+  }
+
+  // Pass 2: Group by canonical (station, fy, date, fuelType, quantityL)
+  const keyGroups = new Map<string, { item: PurchaseRecord; idx: number }[]>();
+  idDeduped.forEach((item, idx) => {
+    const key = getCanonicalPurchaseKey(item);
+    const list = keyGroups.get(key);
+    if (list) list.push({ item, idx });
+    else keyGroups.set(key, [{ item, idx }]);
+  });
+
+  const keepIndices = new Set<number>();
+  for (const group of keyGroups.values()) {
+    if (group.length === 1) {
+      keepIndices.add(group[0].idx);
+      continue;
+    }
+
+    const sample = group[0].item;
+    const station = (sample.stationId || '').trim();
+    const fyStart = getRecordFiscalStartYear(sample) || parseFiscalYearStartBsYear(sample.fiscalYear);
+    const adDate = normalizePurchaseAdDate(sample);
+    const fuel = normalizePurchaseFuelKey(sample.product, sample.productDetail);
+    const qtyScaled = Math.round(Math.abs(Number(sample.quantityL) || 0) * 100);
+    const otherSuffix = fuel === 'other' ? `|${Math.round(Math.abs(Number(sample.taxableAmount) || 0))}` : '';
+    const nocKey = `${adDate}|${fuel}|${qtyScaled}${otherSuffix}`;
+    const nocAuthenticCount =
+      (station === 'co-1' || station === '1') && fyStart === 2083 ? nocCounts.get(nocKey) || 0 : 0;
+
+    let maxKeep: number;
+    if (nocAuthenticCount > 0) {
+      maxKeep = nocAuthenticCount;
+    } else {
+      const batchCounts = new Map<string, number>();
+      for (const entry of group) {
+        const bKey = getPurchaseOriginBatchKey(entry.item, entry.idx);
+        batchCounts.set(bKey, (batchCounts.get(bKey) || 0) + 1);
+      }
+      maxKeep = Math.max(1, ...batchCounts.values());
+    }
+
+    // Prefer noc-real / noc-live / richer metadata first while capping at maxKeep
+    const ranked = [...group].sort((a, b) => {
+      const score = (r: PurchaseRecord) => {
+        if (String(r.id || '').startsWith('noc-real-')) return 3;
+        if (String(r.id || '').startsWith('noc-live-')) return 2;
+        if (r.chalanNo && !/^CH-1\d{3}$/i.test(r.chalanNo)) return 1;
+        return 0;
+      };
+      return score(b.item) - score(a.item) || a.idx - b.idx;
+    });
+
+    for (let i = 0; i < Math.min(maxKeep, ranked.length); i++) {
+      keepIndices.add(ranked[i].idx);
+    }
+  }
+
+  const deduped = idDeduped.filter((_, idx) => keepIndices.has(idx));
+  return {
+    records: deduped,
+    removedCount: records.length - deduped.length,
+    repairedCount,
+  };
+}
+
+/**
+ * Merges incoming NOC sync / Excel / manual purchase records into existing records,
+ * skipping any transaction whose (date, canonical fuel type, quantity) already appears
+ * at the same or higher occurrence count in the register.
+ */
+export function mergeUniquePurchaseRecords(
+  existing: PurchaseRecord[],
+  incoming: PurchaseRecord[]
+): { merged: PurchaseRecord[]; added: PurchaseRecord[]; skipped: PurchaseRecord[] } {
+  const existingIds = new Set(existing.map((p) => `${p.stationId || ''}|${p.fiscalYear || ''}|${p.id}`));
+  const existingCounts = new Map<string, number>();
+  for (const p of existing) {
+    const key = getCanonicalPurchaseKey(p);
+    existingCounts.set(key, (existingCounts.get(key) || 0) + 1);
+  }
+
+  // First account for incoming records that already match an existing ID so they don't mask a missing 2nd consignment
+  const idMatchedCounts = new Map<string, number>();
+  for (const rec of incoming) {
+    const idKey = `${rec.stationId || ''}|${rec.fiscalYear || ''}|${rec.id}`;
+    if (rec.id && existingIds.has(idKey)) {
+      const key = getCanonicalPurchaseKey(rec);
+      idMatchedCounts.set(key, (idMatchedCounts.get(key) || 0) + 1);
+    }
+  }
+
+  const seenIncomingIds = new Set<string>();
+  const unmatchedIncomingCounts = new Map<string, number>();
+  const added: PurchaseRecord[] = [];
+  const skipped: PurchaseRecord[] = [];
+
+  for (const rec of incoming) {
+    const idKey = `${rec.stationId || ''}|${rec.fiscalYear || ''}|${rec.id}`;
+    if (rec.id && (existingIds.has(idKey) || seenIncomingIds.has(idKey))) {
+      skipped.push(rec);
+      continue;
+    }
+
+    const key = getCanonicalPurchaseKey(rec);
+    const occ = (unmatchedIncomingCounts.get(key) || 0) + 1;
+    unmatchedIncomingCounts.set(key, occ);
+
+    const remainingExistingCount = Math.max(0, (existingCounts.get(key) || 0) - (idMatchedCounts.get(key) || 0));
+    if (occ <= remainingExistingCount) {
+      skipped.push(rec);
+      continue;
+    }
+
+    if (rec.id) seenIncomingIds.add(idKey);
+    added.push(rec);
+  }
+
+  return {
+    merged: [...added, ...existing],
+    added,
+    skipped,
+  };
+}
+
+/**
+ * Reconciles a Full Fiscal Year live NOC Portal sync cleanly:
+ * replaces all previous portal-synced NOC records for the station & fiscal year
+ * (purging any stale/wrong-date NOC sync rows from earlier versions) while
+ * preserving manual bills, non-NOC suppliers, and records from other stations/FYs.
+ */
+export function reconcileLiveNocPurchaseRecords(
+  existing: PurchaseRecord[],
+  incoming: PurchaseRecord[],
+  stationId: string,
+  fiscalYear: string
+): { merged: PurchaseRecord[]; addedCount: number; replacedSyncedCount: number } {
+  const targetFyStart = parseFiscalYearStartBsYear(fiscalYear);
+  const isTargetScope = (r: PurchaseRecord) => {
+    if (r.stationId !== stationId) return false;
+    if (targetFyStart) {
+      const recFy = getRecordFiscalStartYear(r) || parseFiscalYearStartBsYear(r.fiscalYear);
+      return !recFy || recFy === targetFyStart;
+    }
+    return r.fiscalYear === fiscalYear;
+  };
+  const isSyncedNocRow = (r: PurchaseRecord) =>
+    r.source === 'portal_sync' ||
+    String(r.id || '').startsWith('noc-live-') ||
+    String(r.id || '').startsWith('noc-real-');
+
+  let replacedSyncedCount = 0;
+  const keptExisting: PurchaseRecord[] = [];
+  for (const r of existing) {
+    if (isTargetScope(r) && isSyncedNocRow(r)) {
+      replacedSyncedCount++;
+      continue;
+    }
+    keptExisting.push(r);
+  }
+
+  const { merged, added } = mergeUniquePurchaseRecords(keptExisting, incoming);
+  return {
+    merged,
+    addedCount: added.length,
+    replacedSyncedCount,
+  };
+}
+
 export function loadStoredPurchases(): PurchaseRecord[] {
   try {
     const raw = localStorage.getItem(PURCHASES_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed) && parsed.length > 0) {
-        // Purge old mock chalans (e.g. noc-live-, CH-9884, or fabricated NOC-CH-)
-        const hasMock = parsed.some(p => p.id?.startsWith('noc-live-') || (p.chalanNo && p.chalanNo.startsWith('CH-988')) || (p.chalanNo && p.chalanNo.startsWith('NOC-CH-')));
+        // Purge old mock chalans (e.g. CH-9884 or fabricated NOC-CH-)
+        const hasMock = parsed.some((p) => (p.chalanNo && p.chalanNo.startsWith('CH-988')) || (p.chalanNo && p.chalanNo.startsWith('NOC-CH-')));
         if (!hasMock) {
-          return parsed;
+          const { records: deduped, removedCount, repairedCount } = deduplicateStoredPurchases(parsed);
+          if (removedCount > 0 || (repairedCount || 0) > 0) {
+            saveStoredPurchases(deduped);
+          }
+          return deduped;
         }
       }
     }
@@ -611,6 +991,7 @@ export function clearAllApplicationData(): void {
   localStorage.removeItem(PURCHASES_STORAGE_KEY);
   localStorage.removeItem(ACTIVE_STATION_STORAGE_KEY);
   localStorage.removeItem(ACTIVE_FY_STORAGE_KEY);
+  localStorage.removeItem(NOC_SYNC_TIMESTAMPS_KEY);
 }
 
 export function loadActiveFy(): string {
@@ -638,11 +1019,256 @@ function parseSpreadsheetNumber(val: unknown): number {
     .replace(/Rs\.?/gi, '')
     .trim();
   if (!cleaned || cleaned === '-') return 0;
-  // Handle parenthesized negative numbers like (1,234.50)
+  // Handle parenthesized negative numbers like (1,234.50), trailing minus 1234.50-, or CR suffix
   const parenMatch = cleaned.match(/^\((.+)\)$/);
-  const numStr = parenMatch ? `-${parenMatch[1]}` : cleaned;
-  const parsed = parseFloat(numStr);
+  if (parenMatch) {
+    const parsed = parseFloat(parenMatch[1]);
+    return Number.isFinite(parsed) ? -Math.abs(parsed) : 0;
+  }
+  const trailingMinusMatch = cleaned.match(/^(.+)-$/);
+  if (trailingMinusMatch) {
+    const parsed = parseFloat(trailingMinusMatch[1]);
+    return Number.isFinite(parsed) ? -Math.abs(parsed) : 0;
+  }
+  const crMatch = cleaned.match(/^(.+?)\s*CR$/i);
+  if (crMatch) {
+    const parsed = parseFloat(crMatch[1]);
+    return Number.isFinite(parsed) ? -Math.abs(parsed) : 0;
+  }
+  const parsed = parseFloat(cleaned);
   return Number.isFinite(parsed) ? parsed : 0;
+}
+
+/**
+ * Compares bill / return invoice numbers in strict ascending numerical chronology
+ * (e.g. SRI8384-00001 < SRI8384-00002 < SRI8384-00003 < SRI8384-00010).
+ */
+export function compareBillNumbersChronologically(aBill?: string, bBill?: string): number {
+  const cleanA = toAsciiDigits(String(aBill ?? '')).trim().toUpperCase();
+  const cleanB = toAsciiDigits(String(bBill ?? '')).trim().toUpperCase();
+  if (cleanA === cleanB) return 0;
+  if (!cleanA) return 1;
+  if (!cleanB) return -1;
+
+  const parseStructured = (bill: string) => {
+    const fySeq = bill.match(/^([A-Z-]+?)(\d{4})[-/](\d+)$/);
+    if (fySeq) {
+      return { prefix: fySeq[1], fy: parseInt(fySeq[2], 10), seq: parseInt(fySeq[3], 10) };
+    }
+    const simpleSeq = bill.match(/^([A-Z-]*?)(\d+)$/);
+    if (simpleSeq) {
+      return { prefix: simpleSeq[1], fy: 0, seq: parseInt(simpleSeq[2], 10) };
+    }
+    return null;
+  };
+
+  const pA = parseStructured(cleanA);
+  const pB = parseStructured(cleanB);
+  if (pA && pB) {
+    if (pA.fy !== pB.fy) return pA.fy - pB.fy;
+    if (pA.seq !== pB.seq) return pA.seq - pB.seq;
+    if (pA.prefix !== pB.prefix) return pA.prefix.localeCompare(pB.prefix);
+  }
+
+  return cleanA.localeCompare(cleanB, undefined, { numeric: true, sensitivity: 'base' });
+}
+
+/**
+ * Keeps Sales Invoices ordered and enforces strict ascending bill number chronology
+ * across all Sales Return (Credit Note) records.
+ */
+export function sortSalesRecordsWithReturnChronology(records: SalesRecord[]): SalesRecord[] {
+  const invoices = records
+    .filter((r) => !r.isCreditNote && r.taxableAmount >= 0)
+    .sort((a, b) => compareBillNumbersChronologically(a.billNo, b.billNo));
+  const returns = records
+    .filter((r) => r.isCreditNote || r.taxableAmount < 0)
+    .sort((a, b) => compareBillNumbersChronologically(a.billNo, b.billNo));
+
+  return [...invoices, ...returns].map((rec, idx) => ({
+    ...rec,
+    sn: idx + 1,
+  }));
+}
+
+export interface SalesParseDiagnostics {
+  rawReturnBillsInFile: string[];
+  missingReturnBills: string[];
+  skippedReturnRows: {
+    sheetName: string;
+    rowIndex: number;
+    billNo: string;
+    reason: string;
+    rawText: string;
+  }[];
+}
+
+/**
+ * Detects gaps in sequential credit note / sales return bill numbers
+ * (e.g. SRI8384-00001, SRI8384-00002, SRI8384-00004 -> returns ["SRI8384-00003"]).
+ */
+export function detectMissingReturnSequences(records: SalesRecord[]): string[] {
+  const returnRecords = records.filter((r) => r.isCreditNote || r.taxableAmount < 0);
+  if (returnRecords.length === 0) return [];
+
+  const groups = new Map<string, { width: number; seqs: Set<number>; maxSeq: number }>();
+
+  for (const r of returnRecords) {
+    const clean = toAsciiDigits(String(r.billNo || '')).trim().toUpperCase();
+    const match = clean.match(/^([A-Z-]*\d{2,4}[-/])(\d+)$/) || clean.match(/^([A-Z-]+)(\d+)$/);
+    if (!match) continue;
+    const prefix = match[1];
+    const numStr = match[2];
+    const seq = parseInt(numStr, 10);
+    if (!Number.isFinite(seq) || seq <= 0 || seq > 100000) continue;
+
+    let entry = groups.get(prefix);
+    if (!entry) {
+      entry = { width: numStr.length, seqs: new Set<number>(), maxSeq: seq };
+      groups.set(prefix, entry);
+    }
+    entry.width = Math.max(entry.width, numStr.length);
+    entry.maxSeq = Math.max(entry.maxSeq, seq);
+    entry.seqs.add(seq);
+  }
+
+  const missing: string[] = [];
+  for (const [prefix, entry] of groups.entries()) {
+    for (let s = 1; s <= entry.maxSeq; s++) {
+      if (!entry.seqs.has(s)) {
+        missing.push(`${prefix}${String(s).padStart(entry.width, '0')}`);
+      }
+    }
+  }
+
+  return missing.sort((a, b) => compareBillNumbersChronologically(a, b));
+}
+
+/**
+ * Refetches / backfills missing Original Invoice (Ref) numbers onto Sales Return records
+ * using (1) external SPAS Ref maps, (2) matching voucher refs in the dataset,
+ * (3) authentic station reference records, and (4) unique non-cash invoice amount/customer matches.
+ */
+export function enrichSalesReturnOriginalRefs(
+  records: SalesRecord[],
+  externalRefMap?: Record<string, string>
+): { records: SalesRecord[]; updatedCount: number } {
+  if (!records || records.length === 0) return { records, updatedCount: 0 };
+
+  const cleanRef = (val?: string) => {
+    const trimmed = toAsciiDigits(String(val ?? '')).trim();
+    if (!trimmed || trimmed === '-' || trimmed.toLowerCase() === 'n/a') return '';
+    return trimmed;
+  };
+
+  const normalizedExternal = new Map<string, string>();
+  if (externalRefMap) {
+    Object.entries(externalRefMap).forEach(([billKey, refVal]) => {
+      const b = toAsciiDigits(String(billKey || '')).trim().toUpperCase();
+      const r = cleanRef(refVal);
+      if (b && r) normalizedExternal.set(b, r);
+    });
+  }
+
+  // Known references by (stationId | fyStart | billNoUpper)
+  const knownByScopedBill = new Map<string, string>();
+  const makeScopedKey = (stationId: string, fyOrDate: SalesRecord, billNo: string) => {
+    const startYear = getRecordFiscalStartYear(fyOrDate) || parseFiscalYearStartBsYear(fyOrDate.fiscalYear) || '';
+    return `${stationId}|${startYear}|${toAsciiDigits(billNo).trim().toUpperCase()}`;
+  };
+
+  AUTHENTIC_PUMP_SALES_RECORDS.forEach((rec) => {
+    const ref = cleanRef(rec.originalInvoiceRef);
+    if ((rec.isCreditNote || rec.taxableAmount < 0) && ref) {
+      knownByScopedBill.set(makeScopedKey(rec.stationId, rec, rec.billNo), ref);
+    }
+  });
+
+  records.forEach((rec) => {
+    const ref = cleanRef(rec.originalInvoiceRef);
+    if ((rec.isCreditNote || rec.taxableAmount < 0) && ref) {
+      knownByScopedBill.set(makeScopedKey(rec.stationId, rec, rec.billNo), ref);
+    }
+  });
+
+  // Index regular invoices by (stationId | fyStart | customerUpper | grossRounded) when unique
+  const invoiceByPartyAmount = new Map<string, string | null>();
+  records.forEach((rec) => {
+    if (rec.isCreditNote || rec.taxableAmount < 0) return;
+    const cust = (rec.customer || '').trim().toUpperCase();
+    if (!cust || cust === 'CASH CUSTOMER' || cust === 'CASH' || cust === 'COUNTER CASH SALES') return;
+    const startYear = getRecordFiscalStartYear(rec) || parseFiscalYearStartBsYear(rec.fiscalYear) || '';
+    const key = `${rec.stationId}|${startYear}|${cust}|${Math.round(Math.abs(rec.grossSales) * 100)}`;
+    if (!invoiceByPartyAmount.has(key)) {
+      invoiceByPartyAmount.set(key, rec.billNo);
+    } else if (invoiceByPartyAmount.get(key) !== rec.billNo) {
+      invoiceByPartyAmount.set(key, null); // ambiguous
+    }
+  });
+
+  let updatedCount = 0;
+  const enriched = records.map((rec) => {
+    if (!rec.isCreditNote && rec.taxableAmount >= 0) return rec;
+    const currentRef = cleanRef(rec.originalInvoiceRef);
+    if (currentRef) return rec;
+
+    const billUpper = toAsciiDigits(rec.billNo || '').trim().toUpperCase();
+    let resolvedRef =
+      normalizedExternal.get(billUpper) ||
+      knownByScopedBill.get(makeScopedKey(rec.stationId, rec, rec.billNo)) ||
+      '';
+
+    if (!resolvedRef) {
+      const cust = (rec.customer || '').trim().toUpperCase();
+      if (cust && cust !== 'CASH CUSTOMER' && cust !== 'CASH' && cust !== 'COUNTER CASH SALES') {
+        const startYear = getRecordFiscalStartYear(rec) || parseFiscalYearStartBsYear(rec.fiscalYear) || '';
+        const key = `${rec.stationId}|${startYear}|${cust}|${Math.round(Math.abs(rec.grossSales) * 100)}`;
+        const uniqueMatch = invoiceByPartyAmount.get(key);
+        if (uniqueMatch) resolvedRef = uniqueMatch;
+      }
+    }
+
+    if (!resolvedRef) return rec;
+    updatedCount++;
+    return {
+      ...rec,
+      originalInvoiceRef: resolvedRef,
+    };
+  });
+
+  // Also backfill product / productDetail onto original regular invoices when a linked return carries a more specific product (e.g., SRI8384-00003 Bike -> SI8384-00192)
+  const returnProductByOrigBill = new Map<string, { product: FuelType; detail?: string }>();
+  const scopedOrigKey = (stationId: string, rec: SalesRecord, billNo: string) => {
+    const startYear = getRecordFiscalStartYear(rec) || parseFiscalYearStartBsYear(rec.fiscalYear) || '';
+    return `${stationId}|${startYear}|${toAsciiDigits(billNo).trim().toUpperCase()}`;
+  };
+  [...AUTHENTIC_PUMP_SALES_RECORDS, ...enriched].forEach((r) => {
+    if (!(r.isCreditNote || r.taxableAmount < 0)) return;
+    const orig = cleanRef(r.originalInvoiceRef);
+    if (!orig) return;
+    const detail = r.productDetail || (r.notes && !/^(auto-captured|spas|excel|manual)/i.test(r.notes) ? r.notes : undefined);
+    if (r.product && r.product !== 'Other') {
+      returnProductByOrigBill.set(scopedOrigKey(r.stationId, r, orig), {
+        product: r.product,
+        detail: detail ? `${detail} (Ref: ${r.billNo})` : `Ref Return: ${r.billNo}`,
+      });
+    }
+  });
+
+  const finalRecords = enriched.map((rec) => {
+    if (rec.isCreditNote || rec.taxableAmount < 0) return rec;
+    if (rec.product !== 'Other') return rec;
+    const match = returnProductByOrigBill.get(scopedOrigKey(rec.stationId, rec, rec.billNo));
+    if (!match) return rec;
+    updatedCount++;
+    return {
+      ...rec,
+      product: match.product,
+      productDetail: rec.productDetail || match.detail,
+    };
+  });
+
+  return { records: finalRecords, updatedCount };
 }
 
 function normalizeImportedProduct(rawVal: unknown): FuelType {
@@ -678,7 +1304,7 @@ function parseSpreadsheetDate(rawVal: unknown): { bsDate: string; adDate: string
     return { bsDate: mapAdDateToBs(today).bsDate, adDate: today };
   }
 
-  // Handle YYYY.MM.DD, YYYY/MM/DD, YYYY-MM-DD (ignoring time component if present)
+  // Handle YYYY.MM.DD, YYYY/MM/DD, YYYY-MM-DD as well as DD/MM/YYYY and D/M/YYYY
   const datePart = raw.split(/\s+/)[0];
   const parts = datePart.split(/[./-]/);
   if (parts.length >= 3 && parts[0].length === 4) {
@@ -692,359 +1318,932 @@ function parseSpreadsheetDate(rawVal: unknown): { bsDate: string; adDate: string
       const adDate = `${y}-${m}-${d}`;
       return { bsDate: mapAdDateToBs(adDate).bsDate, adDate };
     }
+  } else if (parts.length >= 3 && parts[2].length === 4) {
+    const p0 = parseInt(parts[0], 10) || 1;
+    const p1 = parseInt(parts[1], 10) || 1;
+    const y = parseInt(parts[2], 10);
+    // SPAS Transaction Date uses DD/MM/YYYY (e.g., 26/11/2026); handle MM/DD/YYYY if p1 > 12
+    const monthNum = p1 > 12 ? p0 : p1;
+    const dayNum = p1 > 12 ? p1 : p0;
+    const m = String(monthNum).padStart(2, '0');
+    const d = String(dayNum).padStart(2, '0');
+    if (y >= 2070) {
+      const bsDate = `${y}.${m}.${d}`;
+      return { bsDate, adDate: mapBsDateToAd(bsDate) };
+    } else if (y >= 1990 && y < 2070) {
+      const adDate = `${y}-${m}-${d}`;
+      return { bsDate: mapAdDateToBs(adDate).bsDate, adDate };
+    }
   }
 
   const fallbackToday = new Date().toISOString().split('T')[0];
   return { bsDate: raw, adDate: fallbackToday };
 }
 
+function detectSalesHeaders(rows: any[][]): { foundIrd: number; foundEng: number; isHeaderlessIrd: boolean } {
+  const scanLimit = Math.min(rows.length, 60);
+  let foundIrd = -1;
+  let foundEng = -1;
+
+  for (let r = 0; r < scanLimit; r++) {
+    const cells = (rows[r] || []).map((c) => String(c ?? '').replace(/\s+/g, ' ').trim());
+    const joined = cells.join(' | ');
+    const joinedLower = joined.toLowerCase();
+
+    if (
+      foundIrd === -1 &&
+      cells.some((c) => c.includes('मिति')) &&
+      cells.some((c) => c.includes('बीजक')) &&
+      (cells.some((c) => c.includes('खरिदकर्ता')) || cells.some((c) => c.includes('वस्तु')) || cells.some((c) => c.includes('मूल्य')))
+    ) {
+      foundIrd = r;
+      break;
+    }
+
+    if (
+      foundEng === -1 &&
+      (joinedLower.includes('bill no') ||
+        joinedLower.includes('billno') ||
+        joinedLower.includes('bill number') ||
+        joinedLower.includes('invoice no') ||
+        joinedLower.includes('invoiceno') ||
+        joinedLower.includes('invoice number') ||
+        joinedLower.includes('voucher no')) &&
+      (joinedLower.includes('customer') ||
+        joinedLower.includes('buyer') ||
+        joinedLower.includes('party') ||
+        joinedLower.includes('quantity') ||
+        joinedLower.includes('qty') ||
+        joinedLower.includes('product') ||
+        joinedLower.includes('fuel') ||
+        joinedLower.includes('total sales') ||
+        joinedLower.includes('taxable') ||
+        joinedLower.includes('amount'))
+    ) {
+      foundEng = r;
+    }
+  }
+
+  // Detect copied SPAS IRD table body rows even when header rows were not highlighted
+  let isHeaderlessIrd = false;
+  if (foundIrd === -1 && foundEng === -1) {
+    isHeaderlessIrd = rows.slice(0, 20).some((row) => {
+      if (!row || row.length < 8) return false;
+      const dateStr = toAsciiDigits(String(row[0] ?? '').trim());
+      const billStr = toAsciiDigits(String(row[1] ?? '').trim());
+      return /^20\d{2}[./-]\d{1,2}[./-]\d{1,2}/.test(dateStr) && /^(SI|SRI|CN|SR)/i.test(billStr);
+    });
+  }
+
+  return { foundIrd, foundEng, isHeaderlessIrd };
+}
+
+function buildIrdColumnMap(headerCells: string[]) {
+  const findCol = (predicate: (h: string) => boolean, fallbackIdx: number) => {
+    const idx = headerCells.findIndex(predicate);
+    return idx !== -1 ? idx : fallbackIdx;
+  };
+  return {
+    colDate: findCol((h) => h === 'मिति' || h.includes('मिति'), 0),
+    colBillNo: findCol((h) => h.includes('बीजक नम्बर') || h.includes('बीजक नं') || (h.includes('बीजक') && !h.includes('मूल') && !h.includes('सन्दर्भ')), 1),
+    colOriginalRef: findCol((h) => h.includes('मूल बीजक') || h.includes('सन्दर्भ') || h.toLowerCase().includes('ref'), -1),
+    colCustomer: findCol(
+      (h) => h.includes('खरिदकर्ताको नाम') || (h.includes('खरिदकर्ता') && !h.includes('नम्बर') && !h.includes('लेखा')),
+      2
+    ),
+    colPan: findCol(
+      (h) => h.includes('स्थायी लेखा नम्बर') || h.includes('लेखा नम्बर') || h.toLowerCase().includes('pan'),
+      3
+    ),
+    colProduct: findCol(
+      (h) => h.includes('वस्तु वा सेवाको नाम') || (h.includes('वस्तु') && h.includes('नाम')),
+      4
+    ),
+    colQty: findCol(
+      (h) => h.includes('परिमाण') && !h.includes('इकाइ') && !h.includes('मापन'),
+      5
+    ),
+    colUnit: findCol((h) => h.includes('इकाइ') || h.includes('मापन'), 6),
+    colTotalSales: findCol((h) => h.includes('जम्मा बिक्री') || h.includes('जम्मा फिर्ता'), 7),
+    colExempted: findCol((h) => h.includes('कर छुट'), 8),
+    colTaxable: findCol(
+      (h) =>
+        !h.includes('छुट') &&
+        !h.includes('निकासी') &&
+        (h === 'मूल्य (रु)' ||
+          /^मूल्य(\s|\(|$)/.test(h) ||
+          h.includes('करयोग्य')),
+      9
+    ),
+    colVat: findCol(
+      (h) =>
+        !h.includes('खरिदकर्ता') &&
+        !h.includes('करदाता') &&
+        !h.includes('छुट') &&
+        !h.includes('निकासी') &&
+        (h === 'कर (रु)' ||
+          h === 'कर' ||
+          /^कर(\s|\(|$)/.test(h) ||
+          h.includes('कर रकम') ||
+          h.toLowerCase().includes('vat')),
+      10
+    ),
+  };
+}
+
+function isIrdHeaderRow(cells: string[]): boolean {
+  return (
+    cells.some((c) => c.includes('मिति')) &&
+    cells.some((c) => c.includes('बीजक')) &&
+    (cells.some((c) => c.includes('खरिदकर्ता')) || cells.some((c) => c.includes('वस्तु')) || cells.some((c) => c.includes('मूल्य')))
+  );
+}
+
+function isEnglishHeaderRow(joinedLower: string): boolean {
+  return (
+    (joinedLower.includes('bill no') ||
+      joinedLower.includes('billno') ||
+      joinedLower.includes('bill number') ||
+      joinedLower.includes('invoice no') ||
+      joinedLower.includes('invoiceno') ||
+      joinedLower.includes('invoice number') ||
+      joinedLower.includes('voucher no')) &&
+    (joinedLower.includes('customer') ||
+      joinedLower.includes('buyer') ||
+      joinedLower.includes('party') ||
+      joinedLower.includes('quantity') ||
+      joinedLower.includes('qty') ||
+      joinedLower.includes('product') ||
+      joinedLower.includes('fuel') ||
+      joinedLower.includes('total sales') ||
+      joinedLower.includes('taxable') ||
+      joinedLower.includes('amount'))
+  );
+}
+
+function parseSalesWorksheetRows(
+  targetRows: any[][],
+  irdHeaderRowIdx: number,
+  englishHeaderRowIdx: number,
+  isHeaderlessIrd: boolean,
+  stationId: string,
+  fiscalYear: string,
+  sourceLabel: string,
+  sheetIsReturn = false,
+  sheetName = 'Sheet1'
+): {
+  records: SalesRecord[];
+  errors: string[];
+  skippedReturnRows: SalesParseDiagnostics['skippedReturnRows'];
+} {
+  const records: SalesRecord[] = [];
+  const errors: string[] = [];
+  const skippedReturnRows: SalesParseDiagnostics['skippedReturnRows'] = [];
+  let lastValidDates: { bsDate: string; adDate: string } | null = null;
+
+  if (irdHeaderRowIdx !== -1 || isHeaderlessIrd) {
+    // --- Official IRD / SPAS Sales Register ("बिक्री खाता" / "बिक्री फिर्ता खाता" / DetailSalesVatRegister) ---
+    let headerCells = irdHeaderRowIdx !== -1
+      ? (targetRows[irdHeaderRowIdx] || []).map((c) => String(c ?? '').replace(/\s+/g, ' ').trim())
+      : [];
+    let cols = buildIrdColumnMap(headerCells);
+    let inReturnSection = sheetIsReturn;
+
+    const startRow = irdHeaderRowIdx !== -1 ? irdHeaderRowIdx + 1 : 0;
+    for (let r = startRow; r < targetRows.length; r++) {
+      const row = targetRows[r] || [];
+      const rowCells = row.map((c) => String(c ?? '').replace(/\s+/g, ' ').trim());
+      const joinedRow = rowCells.join(' ').trim();
+
+      if (isIrdHeaderRow(rowCells)) {
+        headerCells = rowCells;
+        cols = buildIrdColumnMap(headerCells);
+        if (/बिक्री\s*फिर्ता|sales\s*return|credit\s*note/i.test(joinedRow)) {
+          inReturnSection = true;
+        }
+        continue;
+      }
+
+      if (/बिक्री\s*फिर्ता|sales\s*return|credit\s*note/i.test(joinedRow) && rowCells.filter(Boolean).length <= 4) {
+        inReturnSection = true;
+        continue;
+      }
+
+      const rawDateVal = row[cols.colDate];
+      const rawBillVal = toAsciiDigits(String(row[cols.colBillNo] ?? '').trim());
+      const rawCustomerVal = String(row[cols.colCustomer] ?? '').trim();
+      const rawOrigRefVal = cols.colOriginalRef !== -1 ? toAsciiDigits(String(row[cols.colOriginalRef] ?? '').trim()) : '';
+
+      const firstCellText = toAsciiDigits(String(rawDateVal ?? '').trim());
+      const lowerRowCheck = `${firstCellText} ${rawBillVal} ${rawCustomerVal}`.toLowerCase();
+
+      // Skip empty rows, repeated print headers, or summary/total footer rows
+      if (
+        !rawBillVal ||
+        firstCellText.includes('मिति') ||
+        firstCellText.includes('जम्मा') ||
+        rawBillVal.includes('बीजक') ||
+        lowerRowCheck.includes('grand total') ||
+        lowerRowCheck.includes('sub total') ||
+        lowerRowCheck === 'total' ||
+        /^(total|grand\s*total|sub\s*total|जम्मा)$/i.test(rawBillVal)
+      ) {
+        continue;
+      }
+
+      let bsDate: string;
+      let adDate: string;
+      if (firstCellText) {
+        const parsedDate = parseSpreadsheetDate(rawDateVal);
+        bsDate = parsedDate.bsDate;
+        adDate = parsedDate.adDate;
+        lastValidDates = parsedDate;
+      } else if (lastValidDates) {
+        bsDate = lastValidDates.bsDate;
+        adDate = lastValidDates.adDate;
+      } else {
+        const parsedDate = parseSpreadsheetDate(rawDateVal);
+        bsDate = parsedDate.bsDate;
+        adDate = parsedDate.adDate;
+      }
+
+      const customer = rawCustomerVal || 'CASH CUSTOMER';
+      const panClean = toAsciiDigits(String(row[cols.colPan] ?? '').trim()).replace(/\.0+$/, '');
+      const rawProductStr = String(row[cols.colProduct] ?? '').trim();
+      const product = normalizeImportedProduct(rawProductStr);
+      const unitStr = String(row[cols.colUnit] ?? '').trim();
+
+      const rawQty = parseSpreadsheetNumber(row[cols.colQty]);
+      const rawTotalSales = parseSpreadsheetNumber(row[cols.colTotalSales]);
+      const rawExempted = parseSpreadsheetNumber(row[cols.colExempted]);
+      const rawTaxable = parseSpreadsheetNumber(row[cols.colTaxable]);
+      const rawVat = parseSpreadsheetNumber(row[cols.colVat]);
+
+      const looksLikeReturnBill = inReturnSection || /^(SRI|SR|CN|CRN|RET)/i.test(rawBillVal);
+
+      if (rawQty === 0 && rawTaxable === 0 && rawVat === 0 && rawExempted === 0 && rawTotalSales === 0) {
+        if (looksLikeReturnBill) {
+          skippedReturnRows.push({
+            sheetName,
+            rowIndex: r + 1,
+            billNo: rawBillVal,
+            reason: 'Row present in file with zero amount and zero quantity.',
+            rawText: rowCells.filter(Boolean).join(' | '),
+          });
+        }
+        continue;
+      }
+
+      const isCreditNote =
+        looksLikeReturnBill ||
+        rawTaxable < 0 ||
+        rawVat < 0 ||
+        rawTotalSales < 0 ||
+        rawQty < 0;
+
+      const qtyAbs = Number(Math.abs(rawQty).toFixed(4));
+      let taxableMag = Number(Math.abs(rawTaxable).toFixed(2));
+      let vatMag = Number(Math.abs(rawVat).toFixed(2));
+      const exemptedMag = Number(Math.abs(rawExempted).toFixed(2));
+      if (taxableMag === 0 && vatMag === 0 && Math.abs(rawTotalSales) > 0 && exemptedMag === 0) {
+        const bd = calculateVatBreakdown(Math.abs(rawTotalSales));
+        taxableMag = bd.taxableAmount;
+        vatMag = bd.vatAmount;
+      }
+      const grossMag = Number((taxableMag + vatMag + exemptedMag).toFixed(2));
+
+      const signedTaxable = isCreditNote ? -taxableMag : taxableMag;
+      const signedVat = isCreditNote ? -vatMag : vatMag;
+      const signedGross = isCreditNote ? -grossMag : grossMag;
+
+      const rateBase = taxableMag > 0 ? taxableMag : exemptedMag;
+      const rate = qtyAbs > 0 ? Number((rateBase / qtyAbs).toFixed(4)) : Number(rateBase.toFixed(4));
+
+      const notesParts: string[] = [];
+      if (rawProductStr && product === 'Other') {
+        notesParts.push(rawProductStr);
+      }
+      if (unitStr && unitStr.toUpperCase() !== 'LTR') {
+        notesParts.push(`Unit: ${unitStr}`);
+      }
+
+      const trueStartYear = getRecordFiscalStartYear({
+        nepaliDate: bsDate,
+        date: adDate,
+        billNo: rawBillVal,
+      });
+      const activeStartYear = parseFiscalYearStartBsYear(fiscalYear);
+      const resolvedFy = trueStartYear
+        ? trueStartYear === activeStartYear
+          ? fiscalYear
+          : formatFiscalYearLabel(trueStartYear)
+        : fiscalYear;
+
+      records.push({
+        id: `sales-${Date.now()}-${r}-${Math.random().toString(36).substring(2, 7)}`,
+        sn: records.length + 1,
+        stationId,
+        fiscalYear: resolvedFy,
+        billNo: rawBillVal,
+        originalInvoiceRef: rawOrigRefVal || undefined,
+        date: adDate,
+        nepaliDate: bsDate,
+        customer,
+        customerPan: panClean || undefined,
+        product,
+        productDetail: rawProductStr && (product === 'Other' || rawProductStr.toLowerCase() !== product.toLowerCase()) ? rawProductStr : undefined,
+        quantityL: qtyAbs,
+        rate,
+        grossSales: signedGross,
+        taxableAmount: signedTaxable,
+        vatAmount: signedVat,
+        isCreditNote,
+        notes: notesParts.length > 0 ? notesParts.join(' · ') : sourceLabel,
+      });
+    }
+  } else {
+    // --- Standard English Spreadsheet / SPAS SalesVatRegister / CSV Template Parser ---
+    let headerIdx = englishHeaderRowIdx !== -1 ? englishHeaderRowIdx : 0;
+    let headers = (targetRows[headerIdx] || []).map((h) =>
+      String(h ?? '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, '')
+    );
+    let inReturnSection = sheetIsReturn;
+
+    for (let r = headerIdx + 1; r < targetRows.length; r++) {
+      const rowArr = targetRows[r] || [];
+      const rowTextCells = rowArr.map((c) => String(c ?? '').replace(/\s+/g, ' ').trim());
+      const joinedLower = rowTextCells.join(' | ').toLowerCase();
+
+      if (isEnglishHeaderRow(joinedLower)) {
+        headerIdx = r;
+        headers = rowArr.map((h) =>
+          String(h ?? '')
+            .toLowerCase()
+            .replace(/[^a-z0-9]/g, '')
+        );
+        if (/sales\s*return|credit\s*note/.test(joinedLower)) {
+          inReturnSection = true;
+        }
+        continue;
+      }
+
+      if (/^(sales\s*return|credit\s*note|return\s*register)/i.test(joinedLower.replace(/\|/g, '').trim()) && rowTextCells.filter(Boolean).length <= 2) {
+        inReturnSection = true;
+        continue;
+      }
+
+      const normalized: Record<string, any> = {};
+      headers.forEach((cleanKey, cIdx) => {
+        if (cleanKey) {
+          normalized[cleanKey] = rowArr[cIdx];
+        }
+      });
+
+      const billNo = toAsciiDigits(
+        String(normalized.billno || normalized.invoiceno || normalized.invoicenum || normalized.invoicenumber || normalized.billnumber || normalized.voucherno || '').trim()
+      );
+      const rawDateInput =
+        normalized.transactiondate ||
+        normalized.date ||
+        normalized.invoicedate ||
+        normalized.salesdate;
+      const rawNepaliInput = normalized.nepalidate || normalized.miti;
+
+      const customer = String(
+        normalized.customer || normalized.customername || normalized.buyer || normalized.party || 'CASH CUSTOMER'
+      ).trim();
+
+      // Skip summary / grand total rows (e.g. SPAS bottom row with empty Invoice No and Customer Name = "Total")
+      const firstCellStr = String(rowArr[0] ?? '').trim().toLowerCase();
+      if (
+        (!billNo && /^(total|grand\s*total|sub\s*total|जम्मा)$/i.test(customer)) ||
+        firstCellStr === 'total' ||
+        firstCellStr === 'grand total' ||
+        billNo.toLowerCase() === 'total'
+      ) {
+        continue;
+      }
+
+      const customerPan = toAsciiDigits(
+        String(
+          normalized.pan ||
+            normalized.customerpan ||
+            normalized.buyerpan ||
+            normalized.vatno ||
+            normalized.customervat ||
+            normalized.panno ||
+            ''
+        ).trim()
+      ).replace(/\.0+$/, '');
+
+      const rawProductField =
+        normalized.product ||
+        normalized.fuel ||
+        normalized.item ||
+        normalized.itemname ||
+        normalized.fueltype ||
+        normalized.particulars;
+      const rawProductText = String(rawProductField ?? '').trim();
+      const product: FuelType = rawProductText ? normalizeImportedProduct(rawProductText) : 'Other';
+
+      const quantityL = parseSpreadsheetNumber(
+        normalized.quantity || normalized.qty || normalized.liters || normalized.quantityl || normalized.volume
+      );
+      let rate = parseSpreadsheetNumber(normalized.rate || normalized.price || normalized.unitprice);
+      let grossSales = parseSpreadsheetNumber(
+        normalized.grosssales ||
+          normalized.gross ||
+          normalized.totalsales ||
+          normalized.totalamount ||
+          normalized.netamount ||
+          normalized.nettotal ||
+          normalized.billamount ||
+          normalized.salesamount ||
+          normalized.returnamount ||
+          normalized.totalvalue ||
+          normalized.total ||
+          normalized.amount ||
+          normalized.value
+      );
+      const nonTaxable = parseSpreadsheetNumber(
+        normalized.nontaxablesales ||
+          normalized.nontaxable ||
+          normalized.exemptedsales ||
+          normalized.exempted
+      );
+      const explicitTaxable = parseSpreadsheetNumber(
+        normalized.taxableamount || normalized.taxablesales || normalized.taxablevalue || normalized.taxableamt || normalized.taxable
+      );
+      const explicitVat = parseSpreadsheetNumber(
+        normalized.vatamount || normalized.vatamt || normalized.taxamount || normalized.vatvalue || normalized.vat
+      );
+
+      if (grossSales === 0 && (explicitTaxable !== 0 || explicitVat !== 0 || nonTaxable !== 0)) {
+        grossSales = explicitTaxable + explicitVat + nonTaxable;
+      } else if (grossSales === 0 && quantityL !== 0 && rate !== 0) {
+        grossSales = quantityL * rate;
+      }
+
+      if (!billNo && grossSales === 0 && quantityL === 0) {
+        continue;
+      }
+      if (grossSales === 0 && explicitTaxable === 0 && explicitVat === 0 && nonTaxable === 0 && quantityL === 0) {
+        continue;
+      }
+
+      const typeSignal = String(
+        normalized.documenttype ||
+          normalized.doctype ||
+          normalized.vouchertype ||
+          normalized.trantype ||
+          normalized.transactiontype ||
+          normalized.type ||
+          normalized.status ||
+          ''
+      ).toLowerCase();
+
+      const isCreditNote = Boolean(
+        inReturnSection ||
+          (normalized.isreturn && /^(yes|true|1)$/i.test(String(normalized.isreturn).trim())) ||
+          (normalized.iscreditnote && /^(yes|true|1)$/i.test(String(normalized.iscreditnote).trim())) ||
+          typeSignal.includes('credit') ||
+          typeSignal.includes('return') ||
+          typeSignal === 'cn' ||
+          typeSignal === 'sr' ||
+          /^(SRI|SR|CN|CRN|RET)/i.test(billNo) ||
+          grossSales < 0 ||
+          explicitTaxable < 0 ||
+          explicitVat < 0 ||
+          quantityL < 0
+      );
+
+      const grossMag = Number(Math.abs(grossSales).toFixed(2));
+      const nonTaxableMag = Math.abs(nonTaxable);
+      let taxableMag = Math.abs(explicitTaxable);
+      let vatMag = Math.abs(explicitVat);
+      if (taxableMag === 0 && grossMag > 0) {
+        const taxableGrossPortion = Math.max(0, grossMag - nonTaxableMag);
+        const bd = calculateVatBreakdown(taxableGrossPortion);
+        taxableMag = bd.taxableAmount;
+        vatMag = bd.vatAmount;
+      }
+
+      const qtyAbs = Number(Math.abs(quantityL).toFixed(4));
+      if (rate === 0 && qtyAbs > 0 && taxableMag > 0) {
+        rate = Number((taxableMag / qtyAbs).toFixed(4));
+      } else if (rate === 0 && qtyAbs === 0 && taxableMag > 0) {
+        rate = Number(taxableMag.toFixed(4));
+      }
+
+      const parsedNepali = rawNepaliInput ? parseSpreadsheetDate(rawNepaliInput) : null;
+      const parsedAd = rawDateInput ? parseSpreadsheetDate(rawDateInput) : null;
+
+      const finalAdDate = parsedAd?.adDate || parsedNepali?.adDate || new Date().toISOString().split('T')[0];
+      const finalBsDate = parsedNepali?.bsDate || parsedAd?.bsDate || mapAdDateToBs(finalAdDate).bsDate;
+
+      const originalInvoiceRef = toAsciiDigits(
+        String(
+          normalized.refno ||
+            normalized.referenceno ||
+            normalized.originalinvoiceno ||
+            normalized.originalinvoice ||
+            normalized.originalbillno ||
+            normalized.refbillno ||
+            ''
+        ).trim()
+      );
+      const refNote = originalInvoiceRef ? `Ref: ${originalInvoiceRef}` : '';
+      const finalNotes = String(normalized.notes || normalized.remarks || refNote || sourceLabel);
+
+      const finalBillNo = billNo || `INV-${records.length + 1}`;
+      const trueStartYear = getRecordFiscalStartYear({
+        nepaliDate: finalBsDate,
+        date: finalAdDate,
+        billNo: finalBillNo,
+      });
+      const activeStartYear = parseFiscalYearStartBsYear(fiscalYear);
+      const resolvedFy = trueStartYear
+        ? trueStartYear === activeStartYear
+          ? fiscalYear
+          : formatFiscalYearLabel(trueStartYear)
+        : fiscalYear;
+
+      records.push({
+        id: `sales-${Date.now()}-${r}-${Math.random().toString(36).substring(2, 7)}`,
+        sn: records.length + 1,
+        stationId,
+        fiscalYear: resolvedFy,
+        billNo: finalBillNo,
+        originalInvoiceRef: originalInvoiceRef || undefined,
+        date: finalAdDate,
+        nepaliDate: finalBsDate,
+        customer,
+        customerPan: customerPan || undefined,
+        product,
+        productDetail: rawProductText && (product === 'Other' || rawProductText.toLowerCase() !== product.toLowerCase()) ? rawProductText : undefined,
+        quantityL: qtyAbs,
+        rate: Number(Math.abs(rate).toFixed(4)),
+        grossSales: isCreditNote ? -grossMag : grossMag,
+        taxableAmount: isCreditNote ? -Number(taxableMag.toFixed(2)) : Number(taxableMag.toFixed(2)),
+        vatAmount: isCreditNote ? -Number(vatMag.toFixed(2)) : Number(vatMag.toFixed(2)),
+        isCreditNote,
+        notes: finalNotes,
+      });
+    }
+  }
+
+  return { records: sortSalesRecordsWithReturnChronology(records), errors, skippedReturnRows };
+}
+
 /**
- * Parses uploaded Excel/CSV file containing sales invoices from IRD / SPAS (बिक्री खाता / DetailSalesVatRegister), Swastik, or Tally
+ * Decodes a base64 string or data URL (data:...;base64,...) into raw bytes
+ */
+export function base64ToUint8Array(base64OrDataUrl: string): Uint8Array {
+  const cleaned = base64OrDataUrl.includes(',')
+    ? base64OrDataUrl.slice(base64OrDataUrl.indexOf(',') + 1)
+    : base64OrDataUrl;
+  const binStr = atob(cleaned.replace(/\s+/g, ''));
+  const bytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i++) {
+    bytes[i] = binStr.charCodeAt(i);
+  }
+  return bytes;
+}
+
+/**
+ * Scans the top banner rows of an IRD / SPAS spreadsheet to identify taxpayer PAN & Company Name
+ */
+export function extractSpasMetadataFromBytes(bytes: Uint8Array): { pan?: string; taxpayerName?: string } {
+  try {
+    const workbook = XLSX.read(bytes, { type: 'array', raw: true });
+    for (const sName of workbook.SheetNames) {
+      const ws = workbook.Sheets[sName];
+      const rows = XLSX.utils.sheet_to_json<any[]>(ws, { header: 1, defval: '', raw: true });
+      const topRows = rows.slice(0, 12);
+      let pan: string | undefined;
+      let taxpayerName: string | undefined;
+
+      for (const row of topRows) {
+        const line = toAsciiDigits((row || []).map((c) => String(c ?? '')).join(' ')).replace(/\s+/g, ' ').trim();
+        if (!line) continue;
+
+        if (!pan) {
+          const panMatch = line.match(/(?:PAN|स्थायी लेखा|दर्ता नं)[^0-9]{0,20}(\d{6,12})/i);
+          if (panMatch) pan = panMatch[1];
+        }
+        if (!taxpayerName) {
+          const nameMatch = line.match(/करदाताको नाम\s*[:ः]?\s*([^\n]+?)(?:\s+साल|\s+कर अवधि|$)/i);
+          if (nameMatch && nameMatch[1].trim()) {
+            taxpayerName = nameMatch[1].trim();
+          }
+        }
+      }
+      if (pan || taxpayerName) {
+        return { pan, taxpayerName };
+      }
+    }
+  } catch {
+    // Ignore metadata scan errors
+  }
+  return {};
+}
+
+/**
+ * Automatically identifies which registered petrol pump company a captured SPAS file belongs to
+ */
+export function matchCompanyForSpasDownload(params: {
+  fileName?: string;
+  sourceUrl?: string;
+  bytes?: Uint8Array;
+  hintCompanyName?: string;
+  hintPan?: string;
+  companies: Company[];
+}): Company | undefined {
+  const { fileName = '', sourceUrl = '', bytes, hintCompanyName = '', hintPan = '', companies } = params;
+  if (!companies || companies.length === 0) return undefined;
+
+  const meta = bytes ? extractSpasMetadataFromBytes(bytes) : {};
+  const candidatePan = toAsciiDigits(meta.pan || hintPan).replace(/\D/g, '');
+
+  // 1. Exact PAN match
+  if (candidatePan) {
+    const byPan = companies.find((c) => toAsciiDigits(c.pan || '').replace(/\D/g, '') === candidatePan);
+    if (byPan) return byPan;
+  }
+
+  // 2. SPAS portal URL slug match (e.g. /phatkeshworioilstoreui/ -> co-1)
+  const lowerUrl = sourceUrl.toLowerCase();
+  if (lowerUrl) {
+    for (const c of companies) {
+      const host = (c.softwareHostUrl || '').toLowerCase();
+      if (!host) continue;
+      // Extract app context segment like "phatkeshworioilstoreui"
+      const slugMatch = host.match(/https?:\/\/[^/]+\/([^/?#]+)/i);
+      if (slugMatch && slugMatch[1] && lowerUrl.includes(slugMatch[1].toLowerCase())) {
+        return c;
+      }
+    }
+  }
+
+  // 3. Name matching across spreadsheet header, page hint, URL, and filename
+  const normalizeAlpha = (str: string) => str.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const haystacks = [
+    normalizeAlpha(meta.taxpayerName || ''),
+    normalizeAlpha(hintCompanyName),
+    normalizeAlpha(sourceUrl),
+    normalizeAlpha(fileName),
+  ].filter(Boolean);
+
+  for (const c of companies) {
+    const compAlpha = normalizeAlpha(c.name);
+    if (!compAlpha) continue;
+    if (haystacks.some((h) => h.includes(compAlpha))) {
+      return c;
+    }
+    // Check significant leading words (e.g., "phatkeshwori", "kamakhya", "tapasya", "padma", "kantipur")
+    const significantWords = c.name
+      .toLowerCase()
+      .split(/\s+/)
+      .map((w) => w.replace(/[^a-z0-9]/g, ''))
+      .filter((w) => w.length >= 4 && !['oil', 'store', 'stores', 'traders', 'pvt', 'ltd', 'petrol', 'pump'].includes(w));
+    if (significantWords.length > 0 && haystacks.some((h) => significantWords.every((w) => h.includes(w)))) {
+      return c;
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Validates parsed sales records against the active Fiscal Year and rejects/blocks mismatched records
+ */
+export function validateSalesRecordsFiscalYear(
+  records: SalesRecord[],
+  activeFy: string
+): {
+  validRecords: SalesRecord[];
+  mismatchedRecords: SalesRecord[];
+  detectedMismatchedFys: string[];
+  errorMessage?: string;
+} {
+  const validRecords: SalesRecord[] = [];
+  const mismatchedRecords: SalesRecord[] = [];
+  const mismatchedFySet = new Set<string>();
+
+  for (const r of records) {
+    if (doesRecordMatchFiscalYear(r, activeFy)) {
+      validRecords.push(r);
+    } else {
+      mismatchedRecords.push(r);
+      const startYear = getRecordFiscalStartYear(r);
+      mismatchedFySet.add(startYear ? formatFiscalYearLabel(startYear) : r.fiscalYear || 'Other FY');
+    }
+  }
+
+  const detectedMismatchedFys = Array.from(mismatchedFySet);
+  let errorMessage: string | undefined;
+
+  if (mismatchedRecords.length > 0) {
+    const sampleItems = mismatchedRecords
+      .slice(0, 3)
+      .map((r) => `${r.nepaliDate || r.date}${r.billNo ? ` (${r.billNo})` : ''}`)
+      .join(', ');
+    const fyList = detectedMismatchedFys.join(', ');
+
+    if (validRecords.length === 0) {
+      errorMessage = `Fiscal Year mismatch: All ${mismatchedRecords.length} row(s) belong to ${fyList} (e.g. ${sampleItems}), not the active ${activeFy}. Mismatched fiscal year data is not allowed — switch Fiscal Year in the top header or import ${activeFy} data.`;
+    } else {
+      errorMessage = `Blocked ${mismatchedRecords.length} row(s) from ${fyList} (e.g. ${sampleItems}) because mismatched fiscal year data is not allowed under ${activeFy}.`;
+    }
+  }
+
+  return {
+    validRecords,
+    mismatchedRecords,
+    detectedMismatchedFys,
+    errorMessage,
+  };
+}
+
+/**
+ * Parses uploaded or extension-captured Excel/CSV raw bytes into SalesRecord[]
+ */
+export function parseSalesSpreadsheetBytes(
+  data: Uint8Array,
+  fileName: string,
+  stationId: string,
+  fiscalYear: string,
+  sourcePrefix = 'Imported from'
+): { records: SalesRecord[]; errors: string[]; diagnostics: SalesParseDiagnostics } {
+  // Use raw: true so BS date strings like "2083.04.02" are NOT auto-coerced into Excel serial dates
+  const workbook = XLSX.read(data, { type: 'array', raw: true });
+
+  const preferredOrder = [
+    ...workbook.SheetNames.filter((name) => name.toLowerCase().includes('detailsales')),
+    ...workbook.SheetNames.filter((name) => !name.toLowerCase().includes('detailsales') && name.toLowerCase().includes('sales')),
+    ...workbook.SheetNames.filter((name) => !name.toLowerCase().includes('detailsales') && !name.toLowerCase().includes('sales')),
+  ];
+
+  const allRecords: SalesRecord[] = [];
+  const allErrors: string[] = [];
+  const allSkippedReturnRows: SalesParseDiagnostics['skippedReturnRows'] = [];
+  const rawReturnBillSet = new Set<string>();
+  const seenSheetSig = new Set<string>();
+  let fallbackRows: any[][] = [];
+
+  for (const sName of preferredOrder) {
+    if (!sName) continue;
+    const ws = workbook.Sheets[sName];
+    const rows = XLSX.utils.sheet_to_json<any[]>(ws, { header: 1, defval: '', raw: true });
+    for (const row of rows) {
+      for (const cell of row || []) {
+        const str = toAsciiDigits(String(cell ?? '')).toUpperCase();
+        const matches = str.match(/\b(?:SRI|CRN|CN|SR)\d{2,4}[-/]\d+\b/g);
+        if (matches) {
+          matches.forEach((m) => rawReturnBillSet.add(m));
+        }
+      }
+    }
+    if (fallbackRows.length === 0) {
+      fallbackRows = rows;
+    }
+    const detected = detectSalesHeaders(rows);
+    if (detected.foundIrd !== -1 || detected.foundEng !== -1 || detected.isHeaderlessIrd) {
+      const sheetIsReturn = /return|credit|फिर्ता/i.test(sName);
+      const parsed = parseSalesWorksheetRows(
+        rows,
+        detected.foundIrd,
+        detected.foundEng,
+        detected.isHeaderlessIrd,
+        stationId,
+        fiscalYear,
+        `${sourcePrefix} ${fileName}`,
+        sheetIsReturn,
+        sName
+      );
+      allErrors.push(...parsed.errors);
+      allSkippedReturnRows.push(...parsed.skippedReturnRows);
+      for (const rec of parsed.records) {
+        const sig = `${rec.billNo.toLowerCase()}|${rec.nepaliDate}|${rec.product}|${rec.isCreditNote ? '1' : '0'}|${Math.round(Math.abs(rec.taxableAmount) * 100)}`;
+        if (!seenSheetSig.has(sig)) {
+          seenSheetSig.add(sig);
+          allRecords.push(rec);
+        }
+      }
+    }
+  }
+
+  let finalRecords = allRecords;
+  if (allRecords.length === 0 && fallbackRows.length > 0) {
+    const fb = parseSalesWorksheetRows(
+      fallbackRows,
+      -1,
+      -1,
+      false,
+      stationId,
+      fiscalYear,
+      `${sourcePrefix} ${fileName}`,
+      false,
+      workbook.SheetNames[0] || 'Sheet1'
+    );
+    allErrors.push(...fb.errors);
+    allSkippedReturnRows.push(...fb.skippedReturnRows);
+    finalRecords = fb.records;
+  }
+
+  const sortedRecords = enrichSalesReturnOriginalRefs(
+    sortSalesRecordsWithReturnChronology(finalRecords)
+  ).records;
+  return {
+    records: sortedRecords,
+    errors: allErrors,
+    diagnostics: {
+      rawReturnBillsInFile: Array.from(rawReturnBillSet).sort((a, b) => compareBillNumbersChronologically(a, b)),
+      missingReturnBills: detectMissingReturnSequences(sortedRecords),
+      skippedReturnRows: allSkippedReturnRows,
+    },
+  };
+}
+
+/**
+ * Parses copied text (TSV, HTML table, or CSV) pasted directly from SPAS Sales VAT Register portal
+ */
+export function parseCopiedSalesTableText(
+  rawText: string,
+  stationId: string,
+  fiscalYear: string
+): { records: SalesRecord[]; errors: string[]; diagnostics: SalesParseDiagnostics } {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return {
+      records: [],
+      errors: ['Pasted text is empty.'],
+      diagnostics: { rawReturnBillsInFile: [], missingReturnBills: [], skippedReturnRows: [] },
+    };
+  }
+
+  let rows: any[][] = [];
+  if (/<table|<tr|<td/i.test(trimmed)) {
+    const wb = XLSX.read(trimmed, { type: 'string', raw: true });
+    const ws = wb.Sheets[wb.SheetNames[0]];
+    rows = XLSX.utils.sheet_to_json<any[]>(ws, { header: 1, defval: '', raw: true });
+  } else if (trimmed.includes('\t')) {
+    rows = trimmed.split(/\r?\n/).map((line) => line.split('\t').map((c) => c.trim()));
+  } else {
+    const wb = XLSX.read(trimmed, { type: 'string', raw: true });
+    const ws = wb.Sheets[wb.SheetNames[0]];
+    rows = XLSX.utils.sheet_to_json<any[]>(ws, { header: 1, defval: '', raw: true });
+  }
+
+  const rawReturnBillSet = new Set<string>();
+  for (const row of rows) {
+    for (const cell of row || []) {
+      const str = toAsciiDigits(String(cell ?? '')).toUpperCase();
+      const matches = str.match(/\b(?:SRI|CRN|CN|SR)\d{2,4}[-/]\d+\b/g);
+      if (matches) matches.forEach((m) => rawReturnBillSet.add(m));
+    }
+  }
+
+  const { foundIrd, foundEng, isHeaderlessIrd } = detectSalesHeaders(rows);
+  const parsed = parseSalesWorksheetRows(
+    rows,
+    foundIrd,
+    foundEng,
+    isHeaderlessIrd,
+    stationId,
+    fiscalYear,
+    'Copied from SPAS Sales VAT Register Portal',
+    false,
+    'Clipboard'
+  );
+  const enrichedRecords = enrichSalesReturnOriginalRefs(parsed.records).records;
+  return {
+    records: enrichedRecords,
+    errors: parsed.errors,
+    diagnostics: {
+      rawReturnBillsInFile: Array.from(rawReturnBillSet).sort((a, b) => compareBillNumbersChronologically(a, b)),
+      missingReturnBills: detectMissingReturnSequences(enrichedRecords),
+      skippedReturnRows: parsed.skippedReturnRows,
+    },
+  };
+}
+
+/**
+ * Parses uploaded Excel/CSV file containing sales invoices from IRD / SPAS (बिक्री खाता / DetailSalesVatRegister / SalesVatRegister), Swastik, or Tally
  */
 export async function parseSalesExcelFile(
   file: File,
   stationId: string,
   fiscalYear: string
-): Promise<{ records: SalesRecord[]; errors: string[] }> {
+): Promise<{ records: SalesRecord[]; errors: string[]; diagnostics: SalesParseDiagnostics }> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = (e) => {
       try {
         const data = new Uint8Array(e.target?.result as ArrayBuffer);
-        // Use raw: true so BS date strings like "2083.04.02" are NOT auto-coerced into Excel serial dates
-        const workbook = XLSX.read(data, { type: 'array', raw: true });
-
-        // Pick DetailSalesVatRegister sheet if present, else scan for sales register headers
-        let targetSheetName =
-          workbook.SheetNames.find((name) => name.toLowerCase().includes('detailsales')) ||
-          workbook.SheetNames.find((name) => name.toLowerCase().includes('sales')) ||
-          workbook.SheetNames[0];
-
-        let targetRows: any[][] = [];
-        let irdHeaderRowIdx = -1;
-        let englishHeaderRowIdx = -1;
-
-        const inspectSheet = (sheetName: string) => {
-          const ws = workbook.Sheets[sheetName];
-          const rows = XLSX.utils.sheet_to_json<any[]>(ws, { header: 1, defval: '', raw: true });
-          const scanLimit = Math.min(rows.length, 30);
-          let foundIrd = -1;
-          let foundEng = -1;
-
-          for (let r = 0; r < scanLimit; r++) {
-            const cells = (rows[r] || []).map((c) => String(c ?? '').replace(/\s+/g, ' ').trim());
-            const joined = cells.join(' | ');
-            const joinedLower = joined.toLowerCase();
-
-            if (
-              foundIrd === -1 &&
-              cells.some((c) => c.includes('मिति')) &&
-              cells.some((c) => c.includes('बीजक')) &&
-              (cells.some((c) => c.includes('खरिदकर्ता')) || cells.some((c) => c.includes('वस्तु')) || cells.some((c) => c.includes('मूल्य')))
-            ) {
-              foundIrd = r;
-              break;
-            }
-
-            if (
-              foundEng === -1 &&
-              (joinedLower.includes('bill no') ||
-                joinedLower.includes('billno') ||
-                joinedLower.includes('invoice no') ||
-                joinedLower.includes('invoiceno')) &&
-              (joinedLower.includes('customer') ||
-                joinedLower.includes('quantity') ||
-                joinedLower.includes('qty') ||
-                joinedLower.includes('product') ||
-                joinedLower.includes('fuel'))
-            ) {
-              foundEng = r;
-            }
-          }
-
-          return { rows, foundIrd, foundEng };
-        };
-
-        // Check prioritized sheet first, then fallback across all sheets if no headers matched
-        const orderedSheets = [
-          targetSheetName,
-          ...workbook.SheetNames.filter((s) => s !== targetSheetName),
-        ];
-
-        for (const sName of orderedSheets) {
-          if (!sName) continue;
-          const res = inspectSheet(sName);
-          if (res.foundIrd !== -1 || res.foundEng !== -1) {
-            targetSheetName = sName;
-            targetRows = res.rows;
-            irdHeaderRowIdx = res.foundIrd;
-            englishHeaderRowIdx = res.foundEng;
-            break;
-          }
-          if (targetRows.length === 0) {
-            targetRows = res.rows;
-          }
-        }
-
-        const records: SalesRecord[] = [];
-        const errors: string[] = [];
-
-        if (irdHeaderRowIdx !== -1) {
-          // --- Official IRD / SPAS Sales Register ("बिक्री खाता" / DetailSalesVatRegister) ---
-          const headerCells = (targetRows[irdHeaderRowIdx] || []).map((c) =>
-            String(c ?? '').replace(/\s+/g, ' ').trim()
-          );
-
-          const findCol = (predicate: (h: string) => boolean, fallbackIdx: number) => {
-            const idx = headerCells.findIndex(predicate);
-            return idx !== -1 ? idx : fallbackIdx;
-          };
-
-          const colDate = findCol((h) => h === 'मिति' || h.includes('मिति'), 0);
-          const colBillNo = findCol((h) => h.includes('बीजक नम्बर') || h.includes('बीजक नं') || h.includes('बीजक'), 1);
-          const colCustomer = findCol(
-            (h) => h.includes('खरिदकर्ताको नाम') || (h.includes('खरिदकर्ता') && !h.includes('नम्बर') && !h.includes('लेखा')),
-            2
-          );
-          const colPan = findCol(
-            (h) => h.includes('स्थायी लेखा नम्बर') || h.includes('लेखा नम्बर') || h.toLowerCase().includes('pan'),
-            3
-          );
-          const colProduct = findCol(
-            (h) => h.includes('वस्तु वा सेवाको नाम') || (h.includes('वस्तु') && h.includes('नाम')),
-            4
-          );
-          const colQty = findCol(
-            (h) => h.includes('परिमाण') && !h.includes('इकाइ') && !h.includes('मापन'),
-            5
-          );
-          const colUnit = findCol((h) => h.includes('इकाइ') || h.includes('मापन'), 6);
-          const colTotalSales = findCol((h) => h.includes('जम्मा बिक्री'), 7);
-          const colExempted = findCol((h) => h.includes('कर छुट'), 8);
-          const colTaxable = findCol(
-            (h) =>
-              !h.includes('छुट') &&
-              !h.includes('निकासी') &&
-              (h === 'मूल्य (रु)' ||
-                /^मूल्य(\s|\(|$)/.test(h) ||
-                h.includes('करयोग्य')),
-            9
-          );
-          const colVat = findCol(
-            (h) =>
-              !h.includes('खरिदकर्ता') &&
-              !h.includes('करदाता') &&
-              !h.includes('छुट') &&
-              !h.includes('निकासी') &&
-              (h === 'कर (रु)' ||
-                h === 'कर' ||
-                /^कर(\s|\(|$)/.test(h) ||
-                h.includes('कर रकम') ||
-                h.toLowerCase().includes('vat')),
-            10
-          );
-
-          for (let r = irdHeaderRowIdx + 1; r < targetRows.length; r++) {
-            const row = targetRows[r] || [];
-            const rawDateVal = row[colDate];
-            const rawBillVal = toAsciiDigits(String(row[colBillNo] ?? '').trim());
-            const rawCustomerVal = String(row[colCustomer] ?? '').trim();
-
-            const firstCellText = toAsciiDigits(String(rawDateVal ?? '').trim());
-            const lowerRowCheck = `${firstCellText} ${rawBillVal} ${rawCustomerVal}`.toLowerCase();
-
-            // Skip empty rows, repeated print headers, or summary/total footer rows
-            if (
-              !rawBillVal ||
-              firstCellText.includes('मिति') ||
-              firstCellText.includes('जम्मा') ||
-              rawBillVal.includes('बीजक') ||
-              lowerRowCheck.includes('grand total') ||
-              lowerRowCheck.includes('sub total') ||
-              lowerRowCheck === 'total'
-            ) {
-              continue;
-            }
-
-            const { bsDate, adDate } = parseSpreadsheetDate(rawDateVal);
-            const customer = rawCustomerVal || 'CASH CUSTOMER';
-            const panClean = toAsciiDigits(String(row[colPan] ?? '').trim()).replace(/\.0+$/, '');
-            const rawProductStr = String(row[colProduct] ?? '').trim();
-            const product = normalizeImportedProduct(rawProductStr);
-            const unitStr = String(row[colUnit] ?? '').trim();
-
-            const rawQty = parseSpreadsheetNumber(row[colQty]);
-            const rawTotalSales = parseSpreadsheetNumber(row[colTotalSales]);
-            const rawExempted = parseSpreadsheetNumber(row[colExempted]);
-            let rawTaxable = parseSpreadsheetNumber(row[colTaxable]);
-            const rawVat = parseSpreadsheetNumber(row[colVat]);
-
-            if (rawTaxable === 0 && rawVat === 0 && rawExempted === 0 && rawTotalSales !== 0) {
-              rawTaxable = rawTotalSales;
-            }
-
-            if (rawQty === 0 && rawTaxable === 0 && rawVat === 0 && rawExempted === 0) {
-              continue;
-            }
-
-            const isCreditNote =
-              /^(SRI|SR|CN)/i.test(rawBillVal) ||
-              rawTaxable < 0 ||
-              rawVat < 0 ||
-              rawQty < 0;
-
-            const qtyAbs = Number(Math.abs(rawQty).toFixed(4));
-            const taxableMag = Number(Math.abs(rawTaxable).toFixed(2));
-            const vatMag = Number(Math.abs(rawVat).toFixed(2));
-            const exemptedMag = Number(Math.abs(rawExempted).toFixed(2));
-            const grossMag = Number((taxableMag + vatMag + exemptedMag).toFixed(2));
-
-            const signedTaxable = isCreditNote ? -taxableMag : taxableMag;
-            const signedVat = isCreditNote ? -vatMag : vatMag;
-            const signedGross = isCreditNote ? -grossMag : grossMag;
-
-            const rateBase = taxableMag > 0 ? taxableMag : exemptedMag;
-            const rate = qtyAbs > 0 ? Number((rateBase / qtyAbs).toFixed(4)) : 0;
-
-            const notesParts: string[] = [];
-            if (rawProductStr && product === 'Other') {
-              notesParts.push(rawProductStr);
-            }
-            if (unitStr && unitStr.toUpperCase() !== 'LTR') {
-              notesParts.push(`Unit: ${unitStr}`);
-            }
-
-            records.push({
-              id: `sales-${Date.now()}-${r}-${Math.random().toString(36).substring(2, 7)}`,
-              sn: records.length + 1,
-              stationId,
-              fiscalYear,
-              billNo: rawBillVal,
-              date: adDate,
-              nepaliDate: bsDate,
-              customer,
-              customerPan: panClean || undefined,
-              product,
-              quantityL: qtyAbs,
-              rate,
-              grossSales: signedGross,
-              taxableAmount: signedTaxable,
-              vatAmount: signedVat,
-              isCreditNote,
-              notes: notesParts.length > 0 ? notesParts.join(' · ') : `Imported from ${file.name}`,
-            });
-          }
-        } else {
-          // --- Standard English Spreadsheet / CSV Template Parser ---
-          const headerIdx = englishHeaderRowIdx !== -1 ? englishHeaderRowIdx : 0;
-          const headers = (targetRows[headerIdx] || []).map((h) =>
-            String(h ?? '')
-              .toLowerCase()
-              .replace(/[^a-z0-9]/g, '')
-          );
-
-          for (let r = headerIdx + 1; r < targetRows.length; r++) {
-            const rowArr = targetRows[r] || [];
-            const normalized: Record<string, any> = {};
-            headers.forEach((cleanKey, cIdx) => {
-              if (cleanKey) {
-                normalized[cleanKey] = rowArr[cIdx];
-              }
-            });
-
-            const billNo = toAsciiDigits(
-              String(normalized.billno || normalized.invoiceno || normalized.invoicenum || '').trim()
-            );
-            const rawDateInput = normalized.date || normalized.invoicedate;
-            const rawNepaliInput = normalized.nepalidate || normalized.miti;
-
-            const customer = String(
-              normalized.customer || normalized.customername || normalized.buyer || 'CASH CUSTOMER'
-            ).trim();
-            const customerPan = toAsciiDigits(
-              String(normalized.pan || normalized.customerpan || normalized.buyerpan || '').trim()
-            ).replace(/\.0+$/, '');
-
-            const product = normalizeImportedProduct(
-              normalized.product || normalized.fuel || normalized.item || normalized.fueltype || 'Petrol'
-            );
-
-            const quantityL = parseSpreadsheetNumber(
-              normalized.quantity || normalized.qty || normalized.liters || normalized.quantityl || normalized.volume
-            );
-            let rate = parseSpreadsheetNumber(normalized.rate || normalized.price || normalized.unitprice);
-            let grossSales = parseSpreadsheetNumber(
-              normalized.grosssales || normalized.gross || normalized.total || normalized.amount
-            );
-            const explicitTaxable = parseSpreadsheetNumber(normalized.taxableamount || normalized.taxable);
-            const explicitVat = parseSpreadsheetNumber(normalized.vatamount || normalized.vat);
-
-            if (grossSales === 0 && explicitTaxable !== 0) {
-              grossSales = explicitTaxable + explicitVat;
-            } else if (grossSales === 0 && quantityL !== 0 && rate !== 0) {
-              grossSales = quantityL * rate;
-            }
-
-            if (!billNo && grossSales === 0 && quantityL === 0) {
-              continue;
-            }
-            if (grossSales === 0 && quantityL === 0) {
-              continue;
-            }
-
-            const isCreditNote = Boolean(
-              (normalized.isreturn && String(normalized.isreturn).toLowerCase() === 'yes') ||
-                (normalized.iscreditnote && String(normalized.iscreditnote).toLowerCase() === 'yes') ||
-                (normalized.type && String(normalized.type).toLowerCase().includes('credit')) ||
-                (normalized.type && String(normalized.type).toLowerCase().includes('return')) ||
-                /^(SRI|SR|CN)/i.test(billNo) ||
-                grossSales < 0 ||
-                quantityL < 0
-            );
-
-            const grossMag = Number(Math.abs(grossSales).toFixed(2));
-            let taxableMag = Math.abs(explicitTaxable);
-            let vatMag = Math.abs(explicitVat);
-            if (taxableMag === 0 && grossMag > 0) {
-              const bd = calculateVatBreakdown(grossMag);
-              taxableMag = bd.taxableAmount;
-              vatMag = bd.vatAmount;
-            }
-
-            const qtyAbs = Number(Math.abs(quantityL).toFixed(4));
-            if (rate === 0 && qtyAbs > 0 && taxableMag > 0) {
-              rate = Number((taxableMag / qtyAbs).toFixed(4));
-            }
-
-            const parsedNepali = rawNepaliInput ? parseSpreadsheetDate(rawNepaliInput) : null;
-            const parsedAd = rawDateInput ? parseSpreadsheetDate(rawDateInput) : null;
-
-            const finalAdDate = parsedAd?.adDate || parsedNepali?.adDate || new Date().toISOString().split('T')[0];
-            const finalBsDate = parsedNepali?.bsDate || parsedAd?.bsDate || mapAdDateToBs(finalAdDate).bsDate;
-
-            records.push({
-              id: `sales-${Date.now()}-${r}-${Math.random().toString(36).substring(2, 7)}`,
-              sn: records.length + 1,
-              stationId,
-              fiscalYear,
-              billNo: billNo || `INV-${records.length + 1}`,
-              date: finalAdDate,
-              nepaliDate: finalBsDate,
-              customer,
-              customerPan: customerPan || undefined,
-              product,
-              quantityL: qtyAbs,
-              rate: Number(Math.abs(rate).toFixed(4)),
-              grossSales: isCreditNote ? -grossMag : grossMag,
-              taxableAmount: isCreditNote ? -Number(taxableMag.toFixed(2)) : Number(taxableMag.toFixed(2)),
-              vatAmount: isCreditNote ? -Number(vatMag.toFixed(2)) : Number(vatMag.toFixed(2)),
-              isCreditNote,
-              notes: String(normalized.notes || normalized.remarks || `Imported from ${file.name}`),
-            });
-          }
-        }
-
-        resolve({ records, errors });
+        resolve(parseSalesSpreadsheetBytes(data, file.name, stationId, fiscalYear));
       } catch (err: any) {
         reject(new Error(`Failed to parse sales file: ${err.message}`));
       }
@@ -1082,17 +2281,26 @@ export async function parseNocPurchasesExcelFile(
             normalized[cleanKey] = row[k];
           });
 
-          const chalanNo = normalized.chalanno || normalized.chalan || normalized.deliverynote || `CH-${idx + 1000}`;
-          const nocInvoiceNo = normalized.nocinvoiceno || normalized.invoiceno || normalized.billno || `NOC-${idx + 1000}`;
-          const date = normalized.date || normalized.chalandate || new Date().toISOString().split('T')[0];
-          const nepaliDate = normalized.nepalidate || normalized.miti || '';
-          const depot = normalized.depot || normalized.location || 'NOC Central Depot';
+          const chalanNo = String(
+            normalized.chalanno || normalized.nocchalanno || normalized.chalan || normalized.deliverynote || ''
+          ).trim();
+          const nocInvoiceNo = String(
+            normalized.nocinvoiceno || normalized.invoiceno || normalized.billno || chalanNo || ''
+          ).trim();
+          const rawDateVal = normalized.date || normalized.datead || normalized.chalandate || normalized.invoicedate;
+          const rawBsVal = normalized.nepalidate || normalized.datebsmiti || normalized.miti;
+          const parsedAd = rawDateVal ? parseSpreadsheetDate(rawDateVal) : rawBsVal ? parseSpreadsheetDate(rawBsVal) : parseSpreadsheetDate('');
+          const date = parsedAd.adDate;
+          const nepaliDate = rawBsVal ? parseSpreadsheetDate(rawBsVal).bsDate : parsedAd.bsDate;
+          const depot = String(normalized.depot || normalized.nocdepot || normalized.branch || normalized.location || 'Bagmati Provincial Office (Thankot)').trim();
 
-          let productRaw = (normalized.product || normalized.fuel || normalized.item || 'MS').toString().toUpperCase();
-          const product: 'MS' | 'HSD' = productRaw.includes('DIESEL') || productRaw.includes('HSD') ? 'HSD' : 'MS';
+          const rawProductText = String(
+            normalized.product || normalized.fuelproduct || normalized.fuel || normalized.item || normalized.itemname || normalized.particulars || ''
+          ).trim();
+          const product = rawProductText ? normalizeImportedProduct(rawProductText) : 'Other';
 
-          let quantityKl = parseFloat(normalized.quantitykl || normalized.kl || '0') || 0;
-          let quantityL = parseFloat(normalized.quantityl || normalized.liters || normalized.qty || '0') || 0;
+          let quantityKl = parseSpreadsheetNumber(normalized.quantitykl || normalized.kl);
+          let quantityL = parseSpreadsheetNumber(normalized.quantityl || normalized.quantityliters || normalized.liters || normalized.quantity || normalized.qty);
 
           if (quantityL === 0 && quantityKl > 0) {
             quantityL = quantityKl * 1000;
@@ -1100,39 +2308,58 @@ export async function parseNocPurchasesExcelFile(
             quantityKl = quantityL / 1000;
           }
 
-          const baseRate = parseFloat(normalized.baserate || normalized.rate || normalized.unitrate || '0') || 0;
-          let grossPurchase = parseFloat(normalized.grosspurchase || normalized.gross || normalized.total || normalized.amount || '0') || 0;
+          const baseRate = parseSpreadsheetNumber(normalized.baserate || normalized.baseratersl || normalized.rate || normalized.unitrate);
+          const explicitTaxable = parseSpreadsheetNumber(normalized.taxableamount || normalized.taxableamountrs || normalized.taxable);
+          const explicitVat = parseSpreadsheetNumber(normalized.vatamount || normalized.vatamount13rs || normalized.vat);
+          let grossPurchase = parseSpreadsheetNumber(
+            normalized.grosspurchase || normalized.grosspurchasers || normalized.netamount || normalized.gross || normalized.total || normalized.amount
+          );
 
-          if (grossPurchase === 0 && quantityL > 0 && baseRate > 0) {
+          if (grossPurchase === 0 && explicitTaxable > 0) {
+            grossPurchase = explicitTaxable + (explicitVat || Number((explicitTaxable * 0.13).toFixed(2)));
+          } else if (grossPurchase === 0 && quantityL > 0 && baseRate > 0) {
             grossPurchase = quantityL * baseRate;
           }
 
-          if (grossPurchase <= 0 && quantityL <= 0) {
+          if (grossPurchase <= 0 && quantityL <= 0 && explicitTaxable <= 0) {
             return;
           }
 
-          const { taxableAmount, vatAmount } = calculateVatBreakdown(grossPurchase);
+          const fallbackBreakdown = calculateVatBreakdown(grossPurchase);
+          const taxableAmount = explicitTaxable > 0 ? Number(explicitTaxable.toFixed(2)) : fallbackBreakdown.taxableAmount;
+          const expectedVat = Number((taxableAmount * 0.13).toFixed(2));
+          // Guard against NOC SalesInvoiceReport Excel export duplicating combined tanker VAT/Net onto split rows
+          const vatAmount =
+            explicitVat > 0 && Math.abs(explicitVat - expectedVat) <= 1
+              ? Number(explicitVat.toFixed(2))
+              : taxableAmount > 0
+              ? expectedVat
+              : fallbackBreakdown.vatAmount;
+          if (taxableAmount > 0 && Math.abs(grossPurchase - (taxableAmount + vatAmount)) > 1) {
+            grossPurchase = Number((taxableAmount + vatAmount).toFixed(2));
+          }
 
           records.push({
             id: `pur-${Date.now()}-${idx}-${Math.random().toString(36).substring(2, 7)}`,
             stationId,
             fiscalYear,
-            chalanNo: chalanNo.toString(),
-            nocInvoiceNo: nocInvoiceNo.toString(),
-            date: date.toString(),
-            nepaliDate: nepaliDate ? nepaliDate.toString() : mapAdDateToBs(date.toString()).bsDate,
-            month: mapAdDateToBs(date.toString()).shortMonth,
-            depot: depot.toString(),
+            chalanNo,
+            nocInvoiceNo,
+            date,
+            nepaliDate,
+            month: mapAdDateToBs(date).shortMonth,
+            depot,
             product,
+            productDetail: rawProductText && (product === 'Other' || rawProductText.toLowerCase() !== product.toLowerCase()) ? rawProductText : undefined,
             quantityKl: Number(quantityKl.toFixed(3)),
             quantityL: Number(quantityL.toFixed(2)),
             baseRate: Number(baseRate.toFixed(2)),
             grossPurchase: Number(grossPurchase.toFixed(2)),
             taxableAmount,
             vatAmount,
-            tankerNo: normalized.tankerno || normalized.truckno || '',
+            tankerNo: String(normalized.tankerno || normalized.truckno || '').trim(),
             source: 'excel_upload',
-            notes: normalized.notes || normalized.remarks || '',
+            notes: String(normalized.notes || normalized.remarks || '').trim(),
           });
         });
 
@@ -1433,8 +2660,104 @@ export function downloadSampleNocTemplate(): void {
   XLSX.writeFile(workbook, 'Sample_NOC_Purchases_Template.xlsx');
 }
 
+export interface NocSyncResult {
+  records: PurchaseRecord[];
+  source: 'live_portal' | 'offline_snapshot';
+  startAd: string;
+  endAd: string;
+  latestDateAd: string;
+  latestDateBs: string;
+}
+
+export function getNepalTodayAdIso(): string {
+  const now = new Date(Date.now() + (5 * 60 + 45) * 60 * 1000);
+  return now.toISOString().slice(0, 10);
+}
+
+export function getOfflineNocSnapshot(
+  company: Company,
+  fy: string,
+  scope: 'full_fy' | 'recent' = 'full_fy'
+): NocSyncResult {
+  const allAuthentic = getAuthenticNocPurchases(company.id, fy);
+  const sliced = scope === 'recent' ? allAuthentic.slice(allAuthentic.length - 10) : allAuthentic;
+  const first = sliced[0];
+  const last = sliced[sliced.length - 1];
+  return {
+    records: sliced,
+    source: 'offline_snapshot',
+    startAd: first?.date || '2026-07-17',
+    endAd: last?.date || '2026-11-09',
+    latestDateAd: last?.date || '2026-11-09',
+    latestDateBs: last?.nepaliDate || '2083.07.23',
+  };
+}
+
 // Official NOC Dealer Portal Live Sync
-// Directly extracted and synced with https://eservice.nepaloil.org.np/Home/SalesInvoiceReport
+// Connects via /api/noc-sync to https://eservice.nepaloil.org.np/Home/SalesInvoiceReport
+export async function fetchLiveNocPortalSync(
+  company: Company,
+  fy: string,
+  depot: string,
+  options?: {
+    scope?: 'full_fy' | 'recent';
+    portalUsername?: string;
+    portalPassword?: string;
+    startAd?: string;
+    endAd?: string;
+  }
+): Promise<NocSyncResult> {
+  const todayAd = getNepalTodayAdIso();
+  const fyStartYear = parseFiscalYearStartBsYear(fy) || 2083;
+  const defaultStartAd = fyStartYear === 2083 ? '2026-07-17' : mapBsDateToAd(`${fyStartYear}.04.01`);
+  const defaultEndAd =
+    fyStartYear === 2083
+      ? todayAd < '2027-07-16'
+        ? todayAd
+        : '2027-07-16'
+      : mapBsDateToAd(`${fyStartYear + 1}.03.32`);
+
+  const res = await fetch('/api/noc-sync', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      username: options?.portalUsername || company.portalUsername || company.code || '',
+      password: options?.portalPassword || company.portalPassword || '',
+      fiscalYear: fy,
+      scope: options?.scope || 'full_fy',
+      depot: depot || company.depot,
+      startAd: options?.startAd || defaultStartAd,
+      endAd: options?.endAd || defaultEndAd,
+    }),
+  });
+
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    throw new Error('NOC sync backend endpoint (/api/noc-sync) is unavailable.');
+  }
+
+  const data = await res.json();
+  if (!res.ok || !data?.ok || !Array.isArray(data.records)) {
+    throw new Error(data?.error || `NOC Dealer Portal sync failed (HTTP ${res.status}).`);
+  }
+
+  const mappedRecords: PurchaseRecord[] = data.records.map((r: PurchaseRecord) => ({
+    ...r,
+    stationId: company.id,
+    fiscalYear: fy,
+  }));
+
+  const latest = mappedRecords[mappedRecords.length - 1];
+  return {
+    records: mappedRecords,
+    source: 'live_portal',
+    startAd: data.startAd || defaultStartAd,
+    endAd: data.endAd || defaultEndAd,
+    latestDateAd: data.latestDateAd || latest?.date || defaultEndAd,
+    latestDateBs: data.latestDateBs || latest?.nepaliDate || mapAdDateToBs(defaultEndAd).bsDate,
+  };
+}
+
 export async function simulateNocPortalSync(
   company: Company,
   fy: string,
@@ -1448,45 +2771,185 @@ export async function simulateNocPortalSync(
     rangeEndBs?: string;
   }
 ): Promise<PurchaseRecord[]> {
-  // 1. Try real-time live sync endpoint from Express backend
-  try {
-    const res = await fetch('/api/noc-sync', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        username: options?.portalUsername || company.portalUsername || company.code || 'CDEA3001373',
-        password: options?.portalPassword || company.portalPassword || 'fatkeshwori@123',
-        fiscalYear: fy,
-        scope: options?.scope || 'full_fy',
-        depot: depot || company.depot,
-      }),
-    });
-
-    if (res.ok) {
-      const data = await res.json();
-      if (Array.isArray(data.records) && data.records.length > 0) {
-        return data.records.map((r: PurchaseRecord) => ({
-          ...r,
-          stationId: company.id,
-          fiscalYear: fy,
-        }));
-      }
-    }
-  } catch {
-    // Backend API not reachable, smoothly fall through to authentic bundled NOC dataset
-  }
-
-  // Artificial short delay to provide user visual confirmation of connection
-  await new Promise((res) => setTimeout(res, 800));
-
-  // 2. Authentic NOC Purchase Records directly from eservice.nepaloil.org.np
-  const allAuthentic = getAuthenticNocPurchases(company.id, fy);
-
-  if (options?.scope === 'recent') {
-    // Return the 10 most recent authentic delivery chalans (Kartik 2083)
-    return allAuthentic.slice(allAuthentic.length - 10);
-  }
-
-  // Return all 130 authentic delivery chalans for the fiscal year
-  return allAuthentic;
+  const result = await fetchLiveNocPortalSync(company, fy, depot, options);
+  return result.records;
 }
+
+export interface NocPortalInvoiceRow {
+  branch: string;
+  rawDate: string;
+  adDate: string;
+  bsDate: string;
+  item: string;
+  rate: number;
+  quantity: number;
+  taxableAmount: number;
+  vatAmount: number;
+  netAmount: number;
+  rawVatAmount: number;
+  rawNetAmount: number;
+  isSplitTankerAdjusted: boolean;
+}
+
+export interface NocPartyLedgerRow {
+  rawDate: string;
+  adDate: string;
+  bsDate: string;
+  description: string;
+  item: string;
+  taxableAmount: number;
+  taxAmount: number;
+  debit: number;
+  credit: number;
+  balance: number;
+}
+
+export interface NocPartyLedgerData {
+  customerCode: string;
+  customerName: string;
+  panNumber: string;
+  customerType: string;
+  address: string;
+  currentBalance: number;
+  debitEntries: number;
+  creditEntries: number;
+  openingBalance: number;
+  closingBalance: number;
+  rows: NocPartyLedgerRow[];
+}
+
+export interface NocPortalFullData {
+  startAd: string;
+  endAd: string;
+  salesInvoices: NocPortalInvoiceRow[];
+  partyLedger: NocPartyLedgerData;
+}
+
+export async function fetchNocPortalData(
+  company: Company,
+  fy: string,
+  options?: {
+    portalUsername?: string;
+    portalPassword?: string;
+    startAd?: string;
+    endAd?: string;
+  }
+): Promise<NocPortalFullData> {
+  const todayAd = getNepalTodayAdIso();
+  const fyStartYear = parseFiscalYearStartBsYear(fy) || 2083;
+  const defaultStartAd = fyStartYear === 2083 ? '2026-07-17' : mapBsDateToAd(`${fyStartYear}.04.01`);
+  const defaultEndAd =
+    fyStartYear === 2083
+      ? todayAd < '2027-07-16'
+        ? todayAd
+        : '2027-07-16'
+      : mapBsDateToAd(`${fyStartYear + 1}.03.32`);
+
+  const res = await fetch('/api/noc-portal-data', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      username: options?.portalUsername || company.portalUsername || company.code || '',
+      password: options?.portalPassword || company.portalPassword || '',
+      fiscalYear: fy,
+      depot: company.depot,
+      startAd: options?.startAd || defaultStartAd,
+      endAd: options?.endAd || defaultEndAd,
+    }),
+  });
+
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    throw new Error('NOC portal endpoint (/api/noc-portal-data) is unavailable.');
+  }
+
+  const data = await res.json();
+  if (!res.ok || !data?.ok || !Array.isArray(data.salesInvoices) || !data.partyLedger) {
+    throw new Error(data?.error || `Failed to load NOC portal data (HTTP ${res.status}).`);
+  }
+
+  return {
+    startAd: data.startAd || defaultStartAd,
+    endAd: data.endAd || defaultEndAd,
+    salesInvoices: data.salesInvoices,
+    partyLedger: data.partyLedger,
+  };
+}
+
+export function exportNocPortalSalesInvoicesToExcel(
+  rows: NocPortalInvoiceRow[],
+  company: Company,
+  fy: string
+): void {
+  const exportData = rows.map((r, i) => ({
+    'S.N.': i + 1,
+    'Branch': r.branch,
+    'Date (AD)': r.adDate,
+    'Date (BS)': r.bsDate,
+    'Item': r.item,
+    'Rate (Rs.)': r.rate,
+    'Quantity (Ltr)': r.quantity,
+    'Taxable Amount (Rs.)': r.taxableAmount,
+    'VAT 13% (Rs.)': r.vatAmount,
+    'Net Amount (Rs.)': r.netAmount,
+  }));
+  const worksheet = XLSX.utils.json_to_sheet(exportData);
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, worksheet, 'NOC Sales Invoice');
+  const fileName = `${company.name.replace(/[^a-zA-Z0-9]/g, '_')}_NOC_Sales_Invoices_${fy.replace(/[^a-zA-Z0-9]/g, '_')}.xlsx`;
+  XLSX.writeFile(workbook, fileName);
+}
+
+export function exportNocPartyLedgerToExcel(
+  ledger: NocPartyLedgerData,
+  company: Company,
+  fy: string
+): void {
+  const exportData = ledger.rows.map((r, i) => ({
+    'S.N.': i + 1,
+    'Date (AD)': r.adDate,
+    'Date (BS)': r.bsDate,
+    'Description': r.description,
+    'Item / Particulars': r.item,
+    'Taxable Amount (Rs.)': r.taxableAmount,
+    'Tax Amount (Rs.)': r.taxAmount,
+    'Debit (Rs.)': r.debit,
+    'Credit (Rs.)': r.credit,
+    'Balance (Rs.)': r.balance,
+  }));
+  const worksheet = XLSX.utils.json_to_sheet(exportData);
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, worksheet, 'NOC Party Ledger');
+  const fileName = `${company.name.replace(/[^a-zA-Z0-9]/g, '_')}_NOC_Party_Ledger_${fy.replace(/[^a-zA-Z0-9]/g, '_')}.xlsx`;
+  XLSX.writeFile(workbook, fileName);
+}
+
+export function getNocLastSyncTimestamp(stationId: string, fy: string): number {
+  if (!stationId) return 0;
+  try {
+    const raw = localStorage.getItem(NOC_SYNC_TIMESTAMPS_KEY);
+    if (!raw) return 0;
+    const map = JSON.parse(raw) as Record<string, number>;
+    const val = map[`${stationId}::${fy}`];
+    return typeof val === 'number' && Number.isFinite(val) ? val : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function setNocLastSyncTimestamp(
+  stationId: string,
+  fy: string,
+  timestamp: number = Date.now()
+): void {
+  if (!stationId) return;
+  try {
+    const raw = localStorage.getItem(NOC_SYNC_TIMESTAMPS_KEY);
+    const map = raw ? (JSON.parse(raw) as Record<string, number>) : {};
+    map[`${stationId}::${fy}`] = timestamp;
+    localStorage.setItem(NOC_SYNC_TIMESTAMPS_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage errors
+  }
+}
+

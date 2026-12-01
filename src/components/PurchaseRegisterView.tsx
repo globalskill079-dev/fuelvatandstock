@@ -1,26 +1,35 @@
 import React, { useState } from 'react';
 import { Company, PurchaseRecord } from '../types';
 import { formatRs, formatLiters } from '../utils/vatAndStockCalculations';
-import { 
-  ShoppingCart, 
-  ArrowLeftRight, 
-  Fuel, 
-  Calendar, 
-  Upload, 
-  Download, 
-  Search, 
-  ExternalLink,
+import {
+  ShoppingCart,
+  ArrowLeftRight,
+  Fuel,
+  Calendar,
+  Upload,
+  Download,
+  Search,
   ChevronDown,
-  Plus,
-  FileText,
   ChevronRight,
   Layers,
+  FileText,
+  X,
+  Trash2,
+  AlertTriangle,
   RefreshCw,
-  X
+  Globe,
 } from 'lucide-react';
-import { exportPurchaseRegisterToExcel, downloadSampleNocTemplate } from '../utils/storageAndExport';
+import { exportPurchaseRegisterToExcel, compareBillNumbersChronologically } from '../utils/storageAndExport';
+import { formatRegisterDualDates } from '../utils/nepalCalendar';
+import {
+  groupRowsByInvoice,
+  groupRowsByMonth,
+  groupRowsByParty,
+  GroupedSummaryRow,
+} from '../utils/registerGrouping';
 import { NepalCalendarModal } from './NepalCalendarModal';
 import { ExcelColumnHeader } from './ExcelColumnHeader';
+import { NocPortalTabView } from './NocPortalTabView';
 
 interface PurchaseRegisterViewProps {
   company: Company;
@@ -40,19 +49,39 @@ export const PurchaseRegisterView: React.FC<PurchaseRegisterViewProps> = ({
   onOpenNocSync,
   onOpenManualEntry,
   onOpenImportModal,
+  onClearAll,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
-  const [activeSubTab, setActiveSubTab] = useState<'fuel' | 'excel' | 'other' | 'all'>('fuel');
-  const [expandedRow, setExpandedRow] = useState<string | null>(null);
-  const [isImportMenuOpen, setIsImportMenuOpen] = useState(false);
-  const [isCalendarModalOpen, setIsCalendarModalOpen] = useState(false);
+  const [activeSubTab, setActiveSubTab] = useState<'all' | 'fuel' | 'other' | 'noc_portal'>('all');
+  const [showReturnsInTable, setShowReturnsInTable] = useState<boolean>(false);
+  const [viewMode, setViewMode] = useState<'invoices' | 'month' | 'supplier'>('invoices');
+  const [isGrouped, setIsGrouped] = useState<boolean>(true);
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const [isCalendarModalOpen, setIsCalendarModalOpen] = useState<boolean>(false);
+  const [isClearConfirmOpen, setIsClearConfirmOpen] = useState<boolean>(false);
 
-  // Excel-style interactive sorting and column filtering state
-  const [sortKey, setSortKey] = useState<string | null>('sn');
-  const [sortDir, setSortDir] = useState<'asc' | 'desc' | null>('asc');
+  const toggleGroup = (key: string) => {
+    setExpandedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  // Excel-style interactive sorting and column filtering state (default: latest date first)
+  const [sortKey, setSortKey] = useState<string | null>('nepaliDate');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc' | null>('desc');
   const [columnFilters, setColumnFilters] = useState<Record<string, Set<string> | null>>({});
 
-  const handleSort = (key: string) => {
+  const getProductOrderRank = (product?: string): number => {
+    const p = (product || '').trim().toUpperCase();
+    if (p === 'PETROL' || p === 'MS') return 0;
+    if (p === 'DIESEL' || p === 'HSD') return 1;
+    return 2;
+  };
+
+  const handleSort = (key: string, explicitDir?: 'asc' | 'desc') => {
+    if (explicitDir) {
+      setSortKey(key);
+      setSortDir(explicitDir);
+      return;
+    }
     if (sortKey === key) {
       if (sortDir === 'asc') setSortDir('desc');
       else if (sortDir === 'desc') {
@@ -79,24 +108,11 @@ export const PurchaseRegisterView: React.FC<PurchaseRegisterViewProps> = ({
   const handleClearAllFilters = () => {
     setColumnFilters({});
     setSearchTerm('');
-    setSortKey('sn');
-    setSortDir('asc');
+    setSortKey('nepaliDate');
+    setSortDir('desc');
   };
 
   // Distinct filter values derived from the dataset
-  const uniqueMonths = React.useMemo(() => {
-    const counts: Record<string, number> = {};
-    records.forEach((r) => {
-      const m = (r.month || 'Other').toUpperCase();
-      counts[m] = (counts[m] || 0) + 1;
-    });
-    return Object.entries(counts).map(([val, count]) => ({
-      value: val,
-      label: val,
-      count,
-    }));
-  }, [records]);
-
   const uniqueSuppliers = React.useMemo(() => {
     const counts: Record<string, number> = {};
     records.forEach((r) => {
@@ -110,25 +126,10 @@ export const PurchaseRegisterView: React.FC<PurchaseRegisterViewProps> = ({
     }));
   }, [records]);
 
-  const uniqueRates = React.useMemo(() => {
+  const uniquePans = React.useMemo(() => {
     const counts: Record<string, number> = {};
     records.forEach((r) => {
-      const rateStr = r.baseRate ? r.baseRate.toFixed(2) : '0.00';
-      counts[rateStr] = (counts[rateStr] || 0) + 1;
-    });
-    return Object.entries(counts)
-      .sort((a, b) => parseFloat(a[0]) - parseFloat(b[0]))
-      .map(([val, count]) => ({
-        value: val,
-        label: `Rs. ${val}`,
-        count,
-      }));
-  }, [records]);
-
-  const uniqueProducts = React.useMemo(() => {
-    const counts: Record<string, number> = {};
-    records.forEach((r) => {
-      const p = r.product || 'Other';
+      const p = r.pan || 'No PAN';
       counts[p] = (counts[p] || 0) + 1;
     });
     return Object.entries(counts).map(([val, count]) => ({
@@ -138,40 +139,61 @@ export const PurchaseRegisterView: React.FC<PurchaseRegisterViewProps> = ({
     }));
   }, [records]);
 
-  const NEPAL_MONTH_ORDER: Record<string, number> = {
-    'SHRAWAN': 1, 'BHADRA': 2, 'ASHOJ': 3, 'KARTIK': 4,
-    'MANGSIR': 5, 'POUSH': 6, 'MAGH': 7, 'FALGUN': 8,
-    'CHAITRA': 9, 'BAISAKH': 10, 'JESTHA': 11, 'ASHAD': 12,
-  };
+  const uniqueProducts = React.useMemo(() => {
+    const counts: Record<string, number> = {};
+    records.forEach((r) => {
+      const p = r.product || 'Other';
+      counts[p] = (counts[p] || 0) + 1;
+    });
+    return Object.entries(counts)
+      .map(([val, count]) => ({
+        value: val,
+        label: val,
+        count,
+      }))
+      .sort((a, b) => {
+        const rankDiff = getProductOrderRank(a.value) - getProductOrderRank(b.value);
+        return rankDiff !== 0 ? rankDiff : a.value.localeCompare(b.value);
+      });
+  }, [records]);
 
-  // Filtered & Sorted Records
+  // Filtered & Sorted records
   const filteredRecords = React.useMemo(() => {
+    const hasExplicitProductFilter = Boolean(columnFilters.product && columnFilters.product.size > 0);
     let result = records.filter((rec) => {
-      if (activeSubTab === 'fuel' && rec.category !== 'fuel') return false;
-      if (activeSubTab === 'excel' && rec.category !== 'excel_upload') return false;
-      if (activeSubTab === 'other' && rec.category !== 'other') return false;
+      const isReturn = Boolean(rec.isDebitNote || rec.taxableAmount < 0);
+      if (!showReturnsInTable && isReturn) return false;
+
+      if (!hasExplicitProductFilter) {
+        const prodUpper = (rec.product || '').trim().toUpperCase();
+        const isFuelProduct =
+          prodUpper === 'PETROL' ||
+          prodUpper === 'DIESEL' ||
+          prodUpper === 'MS' ||
+          prodUpper === 'HSD';
+        if (activeSubTab === 'fuel' && !isFuelProduct) return false;
+        if (activeSubTab === 'other' && isFuelProduct) return false;
+      }
 
       // Global search
       if (searchTerm.trim()) {
         const term = searchTerm.toLowerCase();
-        const matchSupplier = rec.supplier ? rec.supplier.toLowerCase().includes(term) : false;
-        const matchMonth = rec.month ? rec.month.toLowerCase().includes(term) : false;
-        const matchProduct = rec.product ? rec.product.toLowerCase().includes(term) : false;
-        const matchRate = rec.baseRate ? String(rec.baseRate).includes(term) : false;
-        const matchChalan = rec.chalanNo ? rec.chalanNo.toLowerCase().includes(term) : false;
-        if (!matchSupplier && !matchMonth && !matchProduct && !matchRate && !matchChalan) return false;
+        const matchBill = (rec.chalanNo || rec.nocInvoiceNo || '').toLowerCase().includes(term);
+        const matchSupplier = (rec.supplier || '').toLowerCase().includes(term);
+        const matchPan = (rec.pan || '').toLowerCase().includes(term);
+        const dual = formatRegisterDualDates(rec.nepaliDate, rec.date);
+        const matchNepaliDate = (rec.nepaliDate || rec.date || rec.month || '').toLowerCase().includes(term) || dual.bs.toLowerCase().includes(term) || dual.ad.toLowerCase().includes(term);
+        const matchProduct = (rec.product || '').toLowerCase().includes(term);
+        const matchDetail = (rec.productDetail || rec.notes || rec.depot || '').toLowerCase().includes(term);
+        if (!matchBill && !matchSupplier && !matchPan && !matchNepaliDate && !matchProduct && !matchDetail) return false;
       }
 
       // Column filters
-      if (columnFilters.month && columnFilters.month.size > 0) {
-        if (!columnFilters.month.has((rec.month || 'Other').toUpperCase())) return false;
-      }
       if (columnFilters.supplier && columnFilters.supplier.size > 0) {
         if (!columnFilters.supplier.has(rec.supplier || 'Nepal Oil Corporation')) return false;
       }
-      if (columnFilters.baseRate && columnFilters.baseRate.size > 0) {
-        const rateStr = rec.baseRate ? rec.baseRate.toFixed(2) : '0.00';
-        if (!columnFilters.baseRate.has(rateStr)) return false;
+      if (columnFilters.pan && columnFilters.pan.size > 0) {
+        if (!columnFilters.pan.has(rec.pan || 'No PAN')) return false;
       }
       if (columnFilters.product && columnFilters.product.size > 0) {
         if (!columnFilters.product.has(rec.product || 'Other')) return false;
@@ -184,52 +206,158 @@ export const PurchaseRegisterView: React.FC<PurchaseRegisterViewProps> = ({
     if (sortKey && sortDir) {
       result = [...result].sort((a, b) => {
         let cmp = 0;
-        if (sortKey === 'month') {
-          const ma = NEPAL_MONTH_ORDER[(a.month || '').toUpperCase()] || 99;
-          const mb = NEPAL_MONTH_ORDER[(b.month || '').toUpperCase()] || 99;
-          cmp = ma - mb;
+        if (sortKey === 'sn') {
+          cmp = (a.sn || 0) - (b.sn || 0);
+        } else if (sortKey === 'nepaliDate') {
+          const da = formatRegisterDualDates(a.nepaliDate, a.date);
+          const db = formatRegisterDualDates(b.nepaliDate, b.date);
+          cmp = (da.bs || a.month || '').localeCompare(db.bs || b.month || '') || da.ad.localeCompare(db.ad);
+          if (cmp === 0) cmp = compareBillNumbersChronologically(a.chalanNo || a.nocInvoiceNo, b.chalanNo || b.nocInvoiceNo);
+          if (cmp === 0) cmp = (a.sn || 0) - (b.sn || 0);
+        } else if (sortKey === 'chalanNo') {
+          cmp = compareBillNumbersChronologically(a.chalanNo || a.nocInvoiceNo, b.chalanNo || b.nocInvoiceNo);
+        } else if (sortKey === 'supplier') {
+          cmp = (a.supplier || '').localeCompare(b.supplier || '');
+        } else if (sortKey === 'pan') {
+          cmp = (a.pan || '').localeCompare(b.pan || '');
+        } else if (sortKey === 'product') {
+          const rankCmp = getProductOrderRank(a.product) - getProductOrderRank(b.product);
+          const prodCmp = rankCmp !== 0 ? rankCmp : (a.product || '').localeCompare(b.product || '');
+          if (prodCmp !== 0) {
+            return sortDir === 'asc' ? prodCmp : -prodCmp;
+          }
+          // Within the same product group, always keep latest date on top
+          const da = formatRegisterDualDates(a.nepaliDate, a.date);
+          const db = formatRegisterDualDates(b.nepaliDate, b.date);
+          const dateDesc = (db.bs || b.month || '').localeCompare(da.bs || a.month || '') || db.ad.localeCompare(da.ad);
+          if (dateDesc !== 0) return dateDesc;
+          return compareBillNumbersChronologically(b.chalanNo || b.nocInvoiceNo, a.chalanNo || a.nocInvoiceNo);
+        } else if (sortKey === 'quantityL') {
+          cmp = a.quantityL - b.quantityL;
         } else if (sortKey === 'baseRate') {
           cmp = (a.baseRate || 0) - (b.baseRate || 0);
         } else if (sortKey === 'taxableAmount') {
-          cmp = (a.taxableAmount || 0) - (b.taxableAmount || 0);
+          cmp = a.taxableAmount - b.taxableAmount;
         } else if (sortKey === 'vatAmount') {
-          cmp = (a.vatAmount || 0) - (b.vatAmount || 0);
-        } else if (sortKey === 'grossPurchase') {
-          cmp = (a.grossPurchase || 0) - (b.grossPurchase || 0);
-        } else if (sortKey === 'supplier') {
-          cmp = (a.supplier || '').localeCompare(b.supplier || '');
-        } else if (sortKey === 'product') {
-          cmp = (a.product || '').localeCompare(b.product || '');
-        } else if (sortKey === 'sn') {
-          cmp = (a.sn || 0) - (b.sn || 0);
+          cmp = a.vatAmount - b.vatAmount;
+        } else if (sortKey === 'netAmount') {
+          cmp = (a.taxableAmount + a.vatAmount) - (b.taxableAmount + b.vatAmount);
         }
         return sortDir === 'asc' ? cmp : -cmp;
       });
     }
 
     return result;
-  }, [records, activeSubTab, searchTerm, columnFilters, sortKey, sortDir]);
+  }, [records, activeSubTab, showReturnsInTable, searchTerm, columnFilters, sortKey, sortDir]);
 
-  // Dynamic calculation strictly from actual uploaded/entered purchase records
-  const grossTaxablePurchases = records.reduce((s, r) => s + r.taxableAmount, 0);
-  const grossReturns = 0;
-  const netTaxable = grossTaxablePurchases - grossReturns;
-  const dieselVolume = records.filter(r => r.product === 'Diesel' || r.product === 'HSD').reduce((s, r) => s + r.quantityL, 0);
-  const petrolVolume = records.filter(r => r.product === 'Petrol' || r.product === 'MS').reduce((s, r) => s + r.quantityL, 0);
-
-  // Dynamic totals for visible/filtered records (Subtotal in Excel)
+  // Subtotals for filtered records (Net: regular purchases minus purchase returns/debit notes)
+  const totalsQuantity = filteredRecords.reduce(
+    (s, r) => s + (r.isDebitNote || r.taxableAmount < 0 ? -Math.abs(r.quantityL) : r.quantityL),
+    0
+  );
   const totalsTaxable = filteredRecords.reduce((s, r) => s + r.taxableAmount, 0);
   const totalsVat = filteredRecords.reduce((s, r) => s + r.vatAmount, 0);
-  const totalsGross = filteredRecords.reduce((s, r) => s + r.grossPurchase, 0);
+  const totalsGross = totalsTaxable + totalsVat;
 
-  const fuelPurchasesCount = records.filter(r => r.category === 'fuel' || r.product === 'MS' || r.product === 'HSD' || r.product === 'Petrol' || r.product === 'Diesel').length;
-  const excelPurchasesCount = records.filter(r => r.category === 'excel_upload').length;
-  const otherPurchasesCount = records.filter(r => r.category === 'other').length;
+  // Dynamic calculation strictly from actual uploaded/entered purchase records
+  const regularPurchases = records.filter((r) => !r.isDebitNote && r.taxableAmount >= 0);
+  const debitNotes = records.filter((r) => Boolean(r.isDebitNote || r.taxableAmount < 0));
 
+  const grossTaxablePurchases = regularPurchases.reduce((s, r) => s + r.taxableAmount, 0);
+  const grossReturns = debitNotes.reduce((s, r) => s + Math.abs(r.taxableAmount), 0);
+  const netTaxable = grossTaxablePurchases - grossReturns;
+
+  const dieselPurchaseVol = regularPurchases
+    .filter((r) => r.product === 'Diesel' || r.product === 'HSD')
+    .reduce((s, r) => s + r.quantityL, 0);
+  const dieselReturnVol = debitNotes
+    .filter((r) => r.product === 'Diesel' || r.product === 'HSD')
+    .reduce((s, r) => s + Math.abs(r.quantityL), 0);
+  const dieselVolume = dieselPurchaseVol;
+  const dieselNet = dieselPurchaseVol - dieselReturnVol;
+
+  const petrolPurchaseVol = regularPurchases
+    .filter((r) => r.product === 'Petrol' || r.product === 'MS')
+    .reduce((s, r) => s + r.quantityL, 0);
+  const petrolReturnVol = debitNotes
+    .filter((r) => r.product === 'Petrol' || r.product === 'MS')
+    .reduce((s, r) => s + Math.abs(r.quantityL), 0);
+  const petrolVolume = petrolPurchaseVol;
+  const petrolNet = petrolPurchaseVol - petrolReturnVol;
+
+  const tablePool = showReturnsInTable ? records : regularPurchases;
+  const fuelPurchasesCount = tablePool.filter((r) => {
+    const prodUpper = (r.product || '').trim().toUpperCase();
+    return (
+      prodUpper === 'PETROL' ||
+      prodUpper === 'DIESEL' ||
+      prodUpper === 'MS' ||
+      prodUpper === 'HSD'
+    );
+  }).length;
+  const otherPurchasesCount = tablePool.length - fuelPurchasesCount;
+
+  const purchaseGroupingAdapter = React.useMemo(
+    () => ({
+      getId: (r: PurchaseRecord) => r.id,
+      getBillNo: (r: PurchaseRecord) => r.chalanNo || r.nocInvoiceNo || '',
+      getPartyName: (r: PurchaseRecord) => r.supplier || 'Nepal Oil Corporation',
+      getPartyPan: (r: PurchaseRecord) => r.pan || '-',
+      getProduct: (r: PurchaseRecord) => r.product || 'Other',
+      getNepaliDate: (r: PurchaseRecord) => r.nepaliDate || r.date || r.month || '',
+      getAdDate: (r: PurchaseRecord) => r.date || '',
+      getMonthHint: (r: PurchaseRecord) => r.month,
+      getSignedQty: (r: PurchaseRecord) =>
+        r.isDebitNote || r.taxableAmount < 0 ? -Math.abs(r.quantityL) : r.quantityL,
+      getTaxable: (r: PurchaseRecord) => r.taxableAmount,
+      getVat: (r: PurchaseRecord) => r.vatAmount,
+    }),
+    []
+  );
+
+  const groupedInvoiceRows = React.useMemo<GroupedSummaryRow<PurchaseRecord>[]>(() => {
+    if (viewMode !== 'invoices' || !isGrouped) return [];
+    return groupRowsByInvoice(filteredRecords, purchaseGroupingAdapter);
+  }, [viewMode, isGrouped, filteredRecords, purchaseGroupingAdapter]);
+
+  const groupedMonthRows = React.useMemo<GroupedSummaryRow<PurchaseRecord>[]>(() => {
+    if (viewMode !== 'month') return [];
+    return groupRowsByMonth(filteredRecords, purchaseGroupingAdapter, !isGrouped);
+  }, [viewMode, isGrouped, filteredRecords, purchaseGroupingAdapter]);
+
+  const groupedSupplierRows = React.useMemo<GroupedSummaryRow<PurchaseRecord>[]>(() => {
+    if (viewMode !== 'supplier') return [];
+    return groupRowsByParty(filteredRecords, purchaseGroupingAdapter, !isGrouped, 'Nepal Oil Corporation');
+  }, [viewMode, isGrouped, filteredRecords, purchaseGroupingAdapter]);
+
+  const getPurchaseProductDetail = (row: PurchaseRecord): string => {
+    const prodUpper = (row.product || '').trim().toUpperCase();
+    const isFuel =
+      prodUpper === 'PETROL' ||
+      prodUpper === 'DIESEL' ||
+      prodUpper === 'MS' ||
+      prodUpper === 'HSD';
+
+    if (row.productDetail && row.productDetail.trim().toLowerCase() !== row.product.toLowerCase()) {
+      return row.productDetail.trim();
+    }
+    if (!isFuel) {
+      if (row.notes && row.notes.trim()) {
+        const cleaned = row.notes
+          .replace(/^NOC Sales Invoice\s*\(Other\)\s*-\s*/i, 'NOC Invoice · ')
+          .trim();
+        return cleaned;
+      }
+      if (row.depot && row.depot.trim()) {
+        return `Branch: ${row.depot.trim()}`;
+      }
+    }
+    return '';
+  };
 
   return (
     <div className="space-y-4">
-      {/* 5 Pastel KPI Summary Cards from Screenshot 2 */}
+      {/* 5 Pastel KPI Summary Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
         {/* Card 1: GROSS TAXABLE PURCHASES */}
         <div className="bg-[#f4f7fc] dark:bg-slate-900 border border-[#e2e8f0] dark:border-slate-800 rounded-2xl p-4 shadow-xs relative overflow-hidden">
@@ -245,7 +373,7 @@ export const PurchaseRegisterView: React.FC<PurchaseRegisterViewProps> = ({
             Rs. {formatRs(grossTaxablePurchases)}
           </div>
           <div className="text-xs text-slate-500 font-medium mt-1">
-            {records.length} Invoices Filed
+            {regularPurchases.length} Invoices ({regularPurchases.length} Lines)
           </div>
         </div>
 
@@ -260,10 +388,10 @@ export const PurchaseRegisterView: React.FC<PurchaseRegisterViewProps> = ({
             </div>
           </div>
           <div className="text-xl font-black text-rose-600 dark:text-rose-400 font-mono tracking-tight">
-            Rs. 0
+            Rs. {formatRs(grossReturns)}
           </div>
           <div className="text-xs text-rose-500 font-medium mt-1">
-            0 Debit Notes
+            {debitNotes.length} Debit Notes
           </div>
         </div>
 
@@ -299,7 +427,7 @@ export const PurchaseRegisterView: React.FC<PurchaseRegisterViewProps> = ({
             {formatLiters(dieselVolume)} Ltr
           </div>
           <div className="text-xs text-slate-500 font-medium mt-1">
-            Net: {formatLiters(dieselVolume)} Ltr
+            Net: {formatLiters(dieselNet)} Ltr
           </div>
         </div>
 
@@ -317,13 +445,14 @@ export const PurchaseRegisterView: React.FC<PurchaseRegisterViewProps> = ({
             {formatLiters(petrolVolume)} Ltr
           </div>
           <div className="text-xs text-slate-500 font-medium mt-1">
-            Net: {formatLiters(petrolVolume)} Ltr
+            Net: {formatLiters(petrolNet)} Ltr
           </div>
         </div>
       </div>
 
-      {/* Date Range Bar */}
+      {/* Date Range & Tool Bar */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl p-3 shadow-xs flex flex-wrap items-center justify-between gap-3">
+        {/* Date Range selectors */}
         <div className="flex flex-wrap items-center gap-2.5 text-xs">
           <span className="font-bold text-slate-700 dark:text-slate-300 uppercase tracking-tight">
             DATE RANGE (AD):
@@ -355,226 +484,229 @@ export const PurchaseRegisterView: React.FC<PurchaseRegisterViewProps> = ({
           </span>
         </div>
 
-        <div className="flex items-center gap-2">
-          {/* Import Dropdown with NOC Portal Sync */}
-          <div className="relative">
+        {/* Action Buttons: Sync NOC, Import, Export, Invoices/Month/Supplier, Grouped */}
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            onClick={onOpenNocSync}
+            title={`Sync ${fiscalYear} purchases from NOC Dealer Portal`}
+            className="flex items-center gap-1.5 bg-sky-600 hover:bg-sky-700 text-white px-3.5 py-1.5 rounded-xl text-xs font-bold transition shadow-xs cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Sync NOC</span>
+          </button>
+
+          <div className="relative group">
             <button
-              onClick={() => setIsImportMenuOpen(!isImportMenuOpen)}
+              onClick={onOpenImportModal}
               className="flex items-center gap-1.5 bg-[#0c192c] hover:bg-[#132540] text-white px-3.5 py-1.5 rounded-xl text-xs font-bold transition shadow-xs cursor-pointer"
             >
               <Upload className="w-3.5 h-3.5" />
               <span>Import</span>
-              <ChevronDown className={`w-3 h-3 text-slate-300 transition-transform ${isImportMenuOpen ? 'rotate-180' : ''}`} />
+              <ChevronDown className="w-3 h-3 text-slate-300" />
+            </button>
+          </div>
+
+          <div className="relative group">
+            <button
+              onClick={() => exportPurchaseRegisterToExcel(filteredRecords, company, fiscalYear)}
+              className="flex items-center gap-1.5 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 px-3.5 py-1.5 rounded-xl text-xs font-bold transition shadow-xs cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5 text-emerald-600" />
+              <span>Export</span>
+              <ChevronDown className="w-3 h-3 text-slate-400" />
+            </button>
+          </div>
+
+          {/* Group View Switches */}
+          <div className="bg-slate-100 dark:bg-slate-800 p-0.5 rounded-xl flex items-center text-xs font-semibold text-slate-600 dark:text-slate-300 border border-slate-200/60 dark:border-slate-700">
+            <button
+              type="button"
+              onClick={() => setViewMode('invoices')}
+              title="View purchase invoices"
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-lg transition cursor-pointer ${
+                viewMode === 'invoices' ? 'bg-white dark:bg-slate-900 text-slate-950 dark:text-white shadow-xs font-bold' : ''
+              }`}
+            >
+              <FileText className="w-3 h-3" />
+              <span>Invoices</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('month')}
+              title="Group purchases by Nepali fiscal month"
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-lg transition cursor-pointer ${
+                viewMode === 'month' ? 'bg-white dark:bg-slate-900 text-slate-950 dark:text-white shadow-xs font-bold' : ''
+              }`}
+            >
+              <Calendar className="w-3 h-3" />
+              <span>Month</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('supplier')}
+              title="Group purchases by supplier"
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-lg transition cursor-pointer ${
+                viewMode === 'supplier' ? 'bg-white dark:bg-slate-900 text-slate-950 dark:text-white shadow-xs font-bold' : ''
+              }`}
+            >
+              <span>Supplier</span>
+            </button>
+          </div>
+
+          {/* Grouped Button */}
+          <button
+            type="button"
+            onClick={() => setIsGrouped(!isGrouped)}
+            title={
+              viewMode === 'invoices'
+                ? 'Toggle consolidation of multi-line bills sharing the same invoice number'
+                : 'Toggle between combined group rows (ON) and product-split breakdown rows (OFF)'
+            }
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition shadow-xs cursor-pointer ${
+              isGrouped
+                ? 'bg-[#0c192c] text-white'
+                : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5" />
+            <span>Grouped</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Sub-bar: Fuel Purchases / Other Purchases & Search Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            onClick={() => setActiveSubTab('all')}
+            className={`flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+              activeSubTab === 'all'
+                ? 'bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+            }`}
+          >
+            <span>All</span>
+            <span className="bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 text-[11px] px-2 py-0.2 rounded-full font-bold">
+              {tablePool.length}
+            </span>
+          </button>
+
+          <button
+            onClick={() => setActiveSubTab('fuel')}
+            className={`flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+              activeSubTab === 'fuel'
+                ? 'bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+            }`}
+          >
+            <span>Fuel Purchases (Petrol & Diesel)</span>
+            <span className="bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400 text-[11px] px-2 py-0.2 rounded-full font-bold">
+              {fuelPurchasesCount} Invoices
+            </span>
+          </button>
+
+          <button
+            onClick={() => setActiveSubTab('other')}
+            className={`flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+              activeSubTab === 'other'
+                ? 'bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+            }`}
+          >
+            <span>Other Purchases</span>
+            <span className="bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[11px] px-1.5 py-0.2 rounded-full font-bold">
+              {otherPurchasesCount}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveSubTab('noc_portal')}
+            className={`flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+              activeSubTab === 'noc_portal'
+                ? 'bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 text-slate-900 dark:text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+            }`}
+          >
+            <Globe className="w-3.5 h-3.5 text-amber-600" />
+            <span>NOC Portal</span>
+            <span className="bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 text-[10px] px-1.5 py-0.2 rounded-full font-bold">
+              Invoices &amp; Ledger
+            </span>
+          </button>
+
+          {activeSubTab !== 'noc_portal' && debitNotes.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowReturnsInTable(!showReturnsInTable)}
+              title="Purchase Returns are tracked in Return Register. Toggle to include/exclude negative debit notes in this table."
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer ${
+                showReturnsInTable
+                  ? 'bg-rose-50 dark:bg-rose-950/50 border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300'
+                  : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+              }`}
+            >
+              <ArrowLeftRight className="w-3 h-3" />
+              <span>{showReturnsInTable ? `Showing Returns (${debitNotes.length})` : `Invoices Only (Excl. ${debitNotes.length} Returns)`}</span>
+            </button>
+          )}
+        </div>
+
+        {/* Search, Record Bill & Clear Register */}
+        {activeSubTab !== 'noc_portal' && (
+          <div className="flex items-center gap-2 flex-1 sm:flex-initial justify-end">
+            <div className="relative min-w-[220px]">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                placeholder="Search purchases..."
+                className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl pl-9 pr-3 py-1.5 text-xs text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:border-slate-400 shadow-xs"
+              />
+            </div>
+
+            <button
+              onClick={onOpenManualEntry}
+              className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded-xl text-xs font-bold transition shadow-xs shrink-0 cursor-pointer"
+            >
+              <span>+ Record Bill</span>
             </button>
 
-            {isImportMenuOpen && (
-              <>
-                <div
-                  className="fixed inset-0 z-20"
-                  onClick={() => setIsImportMenuOpen(false)}
-                />
-                <div className="absolute right-0 mt-1.5 w-80 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-xl z-30 p-2 space-y-1.5 text-xs animate-in fade-in slide-in-from-top-1 duration-150">
-                  {/* NOC Portal Sync option */}
-                  <button
-                    onClick={() => {
-                      setIsImportMenuOpen(false);
-                      onOpenNocSync();
-                    }}
-                    className="w-full flex items-start gap-3 p-2.5 rounded-xl hover:bg-amber-50 dark:hover:bg-amber-950/40 text-left transition group border border-amber-200/80 dark:border-amber-900/60 bg-amber-50/40 dark:bg-amber-950/20"
-                  >
-                    <div className="p-2 rounded-lg bg-[#eab308] text-slate-950 font-black text-xs shrink-0 mt-0.5 shadow-xs">
-                      <RefreshCw className="w-3.5 h-3.5 group-hover:rotate-180 transition-transform duration-300" />
-                    </div>
-                    <div>
-                      <div className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
-                        <span>NOC Portal Sync</span>
-                        <span className="text-[9px] bg-amber-200 dark:bg-amber-900 text-amber-900 dark:text-amber-200 px-1.5 py-0.2 rounded font-black">
-                          2083-04-01 → 2084-03-32
-                        </span>
-                      </div>
-                      <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5 leading-snug">
-                        Login to eservice.nepaloil.org.np and auto-extract fuel purchases for selected fiscal year.
-                      </p>
-                    </div>
-                  </button>
-
-                  {/* Excel Upload option */}
-                  <button
-                    onClick={() => {
-                      setIsImportMenuOpen(false);
-                      onOpenImportModal();
-                    }}
-                    className="w-full flex items-start gap-3 p-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-left transition"
-                  >
-                    <div className="p-2 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5">
-                      <Upload className="w-3.5 h-3.5" />
-                    </div>
-                    <div>
-                      <div className="font-bold text-slate-900 dark:text-white">
-                        Upload Excel / CSV Statements
-                      </div>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                        Import local billing software or vendor delivery sheets
-                      </p>
-                    </div>
-                  </button>
-
-                  {/* Download Template */}
-                  <div className="pt-1 border-t border-slate-100 dark:border-slate-800">
-                    <button
-                      onClick={() => {
-                        setIsImportMenuOpen(false);
-                        downloadSampleNocTemplate();
-                      }}
-                      className="w-full flex items-center justify-between p-2 rounded-lg text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-50 dark:hover:bg-slate-800 text-[11px] font-semibold"
-                    >
-                      <span>Download Sample NOC Template</span>
-                      <Download className="w-3.5 h-3.5 text-slate-400" />
-                    </button>
-                  </div>
-                </div>
-              </>
+            {records.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setIsClearConfirmOpen(true)}
+                title="Delete all vouchers in this station's Purchase Register"
+                className="flex items-center gap-1.5 bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/40 dark:hover:bg-rose-950/70 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-800/60 px-3 py-1.5 rounded-xl text-xs font-bold transition shadow-xs shrink-0 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Clear Register</span>
+              </button>
             )}
           </div>
-
-          <button
-            onClick={() => exportPurchaseRegisterToExcel(filteredRecords, company, fiscalYear)}
-            className="flex items-center gap-1.5 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 px-3.5 py-1.5 rounded-xl text-xs font-bold transition shadow-xs"
-          >
-            <Download className="w-3.5 h-3.5 text-emerald-600" />
-            <span>Export</span>
-            <ChevronDown className="w-3 h-3 text-slate-400" />
-          </button>
-        </div>
+        )}
       </div>
 
-      {/* Sub-tabs Row from Screenshot 2 */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl p-2 shadow-xs flex flex-wrap items-center gap-2 text-xs">
-        <button
-          onClick={() => setActiveSubTab('fuel')}
-          className={`flex items-center gap-2 px-3.5 py-1.5 rounded-xl font-bold transition ${
-            activeSubTab === 'fuel'
-              ? 'bg-slate-100 dark:bg-slate-800 text-slate-950 dark:text-white shadow-xs'
-              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
-          }`}
-        >
-          <FileText className="w-3.5 h-3.5 text-emerald-600" />
-          <span>Fuel Purchases (Petrol & Diesel)</span>
-          <span className="bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400 text-[10px] px-2 py-0.2 rounded-full font-bold">
-            {fuelPurchasesCount} Invoices
-          </span>
-          <span className="bg-emerald-100 dark:bg-emerald-900/60 text-emerald-800 dark:text-emerald-300 text-[9px] px-1.5 py-0.2 rounded uppercase font-black tracking-wide">
-            OFFICIAL VAT REGISTER
-          </span>
-        </button>
-
-        <button
-          onClick={() => setActiveSubTab('excel')}
-          className={`flex items-center gap-2 px-3.5 py-1.5 rounded-xl font-bold transition ${
-            activeSubTab === 'excel'
-              ? 'bg-slate-100 dark:bg-slate-800 text-slate-950 dark:text-white shadow-xs'
-              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
-          }`}
-        >
-          <span className="text-purple-600">📊</span>
-          <span>Excel Uploaded Purchases</span>
-          <span className="bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[10px] px-2 py-0.2 rounded-full font-bold">
-            {excelPurchasesCount} Invoices
-          </span>
-          <span className="bg-indigo-100 dark:bg-indigo-900/60 text-indigo-800 dark:text-indigo-300 text-[9px] px-1.5 py-0.2 rounded uppercase font-black tracking-wide">
-            DIVYA & VENDOR EXCEL
-          </span>
-        </button>
-
-        <button
-          onClick={() => setActiveSubTab('other')}
-          className={`flex items-center gap-2 px-3.5 py-1.5 rounded-xl font-bold transition ${
-            activeSubTab === 'other'
-              ? 'bg-slate-100 dark:bg-slate-800 text-slate-950 dark:text-white shadow-xs'
-              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
-          }`}
-        >
-          <FileText className="w-3.5 h-3.5 text-amber-600" />
-          <span>Other Purchases</span>
-          <span className="bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[10px] px-1.5 py-0.2 rounded-full font-bold">
-            {otherPurchasesCount}
-          </span>
-        </button>
-
-        <button
-          onClick={() => setActiveSubTab('all')}
-          className={`flex items-center gap-2 px-3.5 py-1.5 rounded-xl font-bold transition ${
-            activeSubTab === 'all'
-              ? 'bg-slate-100 dark:bg-slate-800 text-slate-950 dark:text-white shadow-xs'
-              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
-          }`}
-        >
-          <Layers className="w-3.5 h-3.5 text-slate-500" />
-          <span>All Purchases ({records.length})</span>
-        </button>
-      </div>
-
-      {/* Filter bar with Search, Open Software, Add Fuel Purchase */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="relative min-w-[260px]">
-          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={searchTerm}
-            onChange={(e) => setSearchTerm(e.target.value)}
-            placeholder="Search purchases..."
-            className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl pl-9 pr-3 py-1.5 text-xs text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:border-slate-400 shadow-xs"
-          />
-        </div>
-
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => alert(`Opening ${company.softwareType || 'SPAS'} integration link...`)}
-            className="flex items-center gap-1.5 bg-indigo-50 dark:bg-indigo-950/40 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-800/60 px-3 py-1.5 rounded-xl text-xs font-bold transition shadow-xs"
-          >
-            <span>Open Software</span>
-            <ExternalLink className="w-3 h-3" />
-          </button>
-
-          <button
-            onClick={onOpenNocSync}
-            className="flex items-center gap-1.5 bg-[#059669] hover:bg-[#047857] text-white px-3.5 py-1.5 rounded-xl text-xs font-bold transition shadow-xs"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Add Fuel Purchase</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Statutory Notice Banner from Screenshot 2 */}
-      <div className="bg-[#f0fdf4] dark:bg-slate-900 border border-[#bbf7d0] dark:border-emerald-950/80 rounded-2xl p-4 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex items-start gap-3">
-          <div className="p-2 rounded-xl bg-emerald-100 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-400 shrink-0">
-            <FileText className="w-4 h-4" />
-          </div>
-          <div>
-            <h3 className="text-xs font-bold text-emerald-950 dark:text-emerald-200">
-              Statutory VAT Purchase Register — Fuel Purchases (Petrol & Diesel)
-            </h3>
-            <p className="text-[11px] text-emerald-800/90 dark:text-emerald-400 mt-0.5">
-              Official VAT registered fuel purchases (MS Petrol, HSD Diesel, SKO Kerosene) uploaded or recorded for statutory returns, stock calculations, and Annex registers.
-            </p>
-          </div>
-        </div>
-
-        <span className="bg-emerald-100 dark:bg-emerald-900/60 text-emerald-800 dark:text-emerald-300 text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded shrink-0 self-start sm:self-center">
-          OFFICIAL VAT REGISTER
-        </span>
-      </div>
-
-      {/* Data Table with Totals Row */}
+      {activeSubTab === 'noc_portal' ? (
+        <NocPortalTabView company={company} fiscalYear={fiscalYear} />
+      ) : (
+      /* Main High-Density Data Table */
       <div className="bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl shadow-xs overflow-hidden">
         {/* Totals Strip (Excel Subtotal Bar) */}
         <div className="bg-slate-50 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-700 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs font-bold">
           <div className="flex items-center gap-3">
             <span className="text-slate-900 dark:text-white uppercase tracking-wider">TOTALS</span>
             <span className="text-[11px] font-normal text-slate-500 font-sans">
-              ({filteredRecords.length} of {records.length} records shown)
+              {viewMode === 'month'
+                ? `(${groupedMonthRows.length} month ${isGrouped ? 'groups' : 'product rows'} · ${filteredRecords.length} of ${tablePool.length} ${showReturnsInTable ? 'records' : 'invoices'})`
+                : viewMode === 'supplier'
+                ? `(${groupedSupplierRows.length} supplier ${isGrouped ? 'groups' : 'product rows'} · ${filteredRecords.length} of ${tablePool.length} ${showReturnsInTable ? 'records' : 'invoices'})`
+                : isGrouped && groupedInvoiceRows.length !== filteredRecords.length
+                ? `(${groupedInvoiceRows.length} invoices · ${filteredRecords.length} of ${tablePool.length} lines shown)`
+                : `(${filteredRecords.length} of ${tablePool.length} ${showReturnsInTable ? 'records' : 'invoices'} shown)`}
             </span>
             {hasActiveFilters && (
               <button
@@ -587,234 +719,740 @@ export const PurchaseRegisterView: React.FC<PurchaseRegisterViewProps> = ({
               </button>
             )}
           </div>
-          <div className="flex items-center gap-8 font-mono">
-            <span className="text-slate-900 dark:text-white">Rs. {formatRs(totalsTaxable)}</span>
-            <span className="text-slate-700 dark:text-slate-300">Rs. {formatRs(totalsVat)}</span>
-            <span className="text-slate-900 dark:text-white">Rs. {formatRs(totalsGross)}</span>
+          <div className="flex items-center gap-6 font-mono text-[11px] sm:text-xs">
+            <span className="text-slate-700 dark:text-slate-300">
+              Qty: <strong className="text-slate-900 dark:text-white">{formatLiters(totalsQuantity)} L</strong>
+            </span>
+            <span className="text-slate-700 dark:text-slate-300">
+              Taxable: <strong className="text-slate-900 dark:text-white">Rs. {formatRs(totalsTaxable)}</strong>
+            </span>
+            <span className="text-slate-700 dark:text-slate-300">
+              VAT: <strong className="text-emerald-600 dark:text-emerald-400">Rs. {formatRs(totalsVat)}</strong>
+            </span>
+            <span className="text-slate-700 dark:text-slate-300">
+              Total: <strong className="text-slate-900 dark:text-white">Rs. {formatRs(totalsGross)}</strong>
+            </span>
           </div>
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs border-collapse">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 text-[10px] font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wider">
-                <th className="py-2.5 px-3 w-16 text-center">
-                  <ExcelColumnHeader
-                    title="S.N."
-                    columnKey="sn"
-                    align="center"
-                    currentSortKey={sortKey}
-                    currentSortDir={sortDir}
-                    onSort={handleSort}
-                    isNumeric
-                  />
-                </th>
-                <th className="py-2.5 px-3">
-                  <ExcelColumnHeader
-                    title="MONTH"
-                    columnKey="month"
-                    currentSortKey={sortKey}
-                    currentSortDir={sortDir}
-                    onSort={handleSort}
-                    uniqueValues={uniqueMonths}
-                    selectedFilterValues={columnFilters.month}
-                    onFilterChange={(v) => handleFilterChange('month', v)}
-                  />
-                </th>
-                <th className="py-2.5 px-3">
-                  <ExcelColumnHeader
-                    title="SUPPLIER"
-                    columnKey="supplier"
-                    currentSortKey={sortKey}
-                    currentSortDir={sortDir}
-                    onSort={handleSort}
-                    uniqueValues={uniqueSuppliers}
-                    selectedFilterValues={columnFilters.supplier}
-                    onFilterChange={(v) => handleFilterChange('supplier', v)}
-                  />
-                </th>
-                <th className="py-2.5 px-3 text-right">
-                  <ExcelColumnHeader
-                    title="RATE (RS)"
-                    columnKey="baseRate"
-                    align="right"
-                    currentSortKey={sortKey}
-                    currentSortDir={sortDir}
-                    onSort={handleSort}
-                    uniqueValues={uniqueRates}
-                    selectedFilterValues={columnFilters.baseRate}
-                    onFilterChange={(v) => handleFilterChange('baseRate', v)}
-                    isNumeric
-                  />
-                </th>
-                <th className="py-2.5 px-3">
-                  <ExcelColumnHeader
-                    title="PRODUCT / ITEM"
-                    columnKey="product"
-                    currentSortKey={sortKey}
-                    currentSortDir={sortDir}
-                    onSort={handleSort}
-                    uniqueValues={uniqueProducts}
-                    selectedFilterValues={columnFilters.product}
-                    onFilterChange={(v) => handleFilterChange('product', v)}
-                  />
-                </th>
-                <th className="py-2.5 px-3 text-right">
-                  <ExcelColumnHeader
-                    title="TAXABLE AMT"
-                    columnKey="taxableAmount"
-                    align="right"
-                    currentSortKey={sortKey}
-                    currentSortDir={sortDir}
-                    onSort={handleSort}
-                    isNumeric
-                  />
-                </th>
-                <th className="py-2.5 px-3 text-right">
-                  <ExcelColumnHeader
-                    title="VAT (13%)"
-                    columnKey="vatAmount"
-                    align="right"
-                    currentSortKey={sortKey}
-                    currentSortDir={sortDir}
-                    onSort={handleSort}
-                    isNumeric
-                  />
-                </th>
-                <th className="py-2.5 px-3 text-right">
-                  <ExcelColumnHeader
-                    title="TOTAL AMT"
-                    columnKey="grossPurchase"
-                    align="right"
-                    currentSortKey={sortKey}
-                    currentSortDir={sortDir}
-                    onSort={handleSort}
-                    isNumeric
-                  />
-                </th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-              {filteredRecords.length === 0 ? (
-                <tr>
-                  <td colSpan={8} className="py-12 px-4 text-center">
-                    <div className="max-w-md mx-auto space-y-3">
-                      <div className="w-12 h-12 mx-auto rounded-2xl bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-400">
-                        <ShoppingCart className="w-6 h-6" />
-                      </div>
-                      <div className="text-sm font-bold text-slate-800 dark:text-slate-200">
-                        No purchase records matching filters
-                      </div>
-                      <p className="text-xs text-slate-500">
-                        Try resetting your Excel column filters or search term to see records.
-                      </p>
-                      <div className="flex items-center justify-center gap-2 pt-1">
-                        {hasActiveFilters && (
-                          <button
-                            type="button"
-                            onClick={handleClearAllFilters}
-                            className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold px-3 py-1.5 rounded-lg transition"
-                          >
-                            Reset All Filters
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={onOpenNocSync}
-                          className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold px-3 py-1.5 rounded-lg transition"
-                        >
-                          + Add Fuel Purchase
-                        </button>
-                      </div>
-                    </div>
-                  </td>
+          {viewMode === 'invoices' ? (
+            <table className="w-full text-left text-xs border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 text-[10px] font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wider">
+                  <th className="py-1.5 px-2.5 w-14 text-center">
+                    <ExcelColumnHeader
+                      title="S.NO."
+                      columnKey="sn"
+                      align="center"
+                      currentSortKey={sortKey}
+                      currentSortDir={sortDir}
+                      onSort={handleSort}
+                      isNumeric
+                    />
+                  </th>
+                  <th className="py-1.5 px-2.5">
+                    <ExcelColumnHeader
+                      title="DATE (BS/AD)"
+                      columnKey="nepaliDate"
+                      currentSortKey={sortKey}
+                      currentSortDir={sortDir}
+                      onSort={handleSort}
+                    />
+                  </th>
+                  <th className="py-1.5 px-2.5">
+                    <ExcelColumnHeader
+                      title="BILL / INVOICE NO"
+                      columnKey="chalanNo"
+                      currentSortKey={sortKey}
+                      currentSortDir={sortDir}
+                      onSort={handleSort}
+                    />
+                  </th>
+                  <th className="py-1.5 px-2.5">
+                    <ExcelColumnHeader
+                      title="SUPPLIER NAME (PARTICULARS)"
+                      columnKey="supplier"
+                      currentSortKey={sortKey}
+                      currentSortDir={sortDir}
+                      onSort={handleSort}
+                      uniqueValues={uniqueSuppliers}
+                      selectedFilterValues={columnFilters.supplier}
+                      onFilterChange={(v) => handleFilterChange('supplier', v)}
+                    />
+                  </th>
+                  <th className="py-1.5 px-2.5">
+                    <ExcelColumnHeader
+                      title="SUPPLIER PAN/VAT"
+                      columnKey="pan"
+                      currentSortKey={sortKey}
+                      currentSortDir={sortDir}
+                      onSort={handleSort}
+                      uniqueValues={uniquePans}
+                      selectedFilterValues={columnFilters.pan}
+                      onFilterChange={(v) => handleFilterChange('pan', v)}
+                    />
+                  </th>
+                  <th className="py-1.5 px-2.5">
+                    <ExcelColumnHeader
+                      title="PRODUCT"
+                      columnKey="product"
+                      currentSortKey={sortKey}
+                      currentSortDir={sortDir}
+                      onSort={handleSort}
+                      uniqueValues={uniqueProducts}
+                      selectedFilterValues={columnFilters.product}
+                      onFilterChange={(v) => handleFilterChange('product', v)}
+                      sortAscLabel="Sort: Petrol → Diesel → Other"
+                      sortDescLabel="Sort: Other → Diesel → Petrol"
+                    />
+                  </th>
+                  <th className="py-1.5 px-2.5 text-right">
+                    <ExcelColumnHeader
+                      title="QUANTITY (LTR)"
+                      columnKey="quantityL"
+                      align="right"
+                      currentSortKey={sortKey}
+                      currentSortDir={sortDir}
+                      onSort={handleSort}
+                      isNumeric
+                    />
+                  </th>
+                  <th className="py-1.5 px-2.5 text-right">
+                    <ExcelColumnHeader
+                      title="RATE (RS.)"
+                      columnKey="baseRate"
+                      align="right"
+                      currentSortKey={sortKey}
+                      currentSortDir={sortDir}
+                      onSort={handleSort}
+                      isNumeric
+                    />
+                  </th>
+                  <th className="py-1.5 px-2.5 text-right">
+                    <ExcelColumnHeader
+                      title="TAXABLE AMT (RS.)"
+                      columnKey="taxableAmount"
+                      align="right"
+                      currentSortKey={sortKey}
+                      currentSortDir={sortDir}
+                      onSort={handleSort}
+                      isNumeric
+                    />
+                  </th>
+                  <th className="py-1.5 px-2.5 text-right">
+                    <ExcelColumnHeader
+                      title="VAT (13%) (RS.)"
+                      columnKey="vatAmount"
+                      align="right"
+                      currentSortKey={sortKey}
+                      currentSortDir={sortDir}
+                      onSort={handleSort}
+                      isNumeric
+                    />
+                  </th>
+                  <th className="py-1.5 px-2.5 text-right">
+                    <ExcelColumnHeader
+                      title="NET AMT (RS.)"
+                      columnKey="netAmount"
+                      align="right"
+                      currentSortKey={sortKey}
+                      currentSortDir={sortDir}
+                      onSort={handleSort}
+                      isNumeric
+                    />
+                  </th>
                 </tr>
-              ) : (
-                filteredRecords.map((row, idx) => {
-                const isExpanded = expandedRow === row.id;
-                return (
-                  <React.Fragment key={row.id}>
-                    <tr
-                      onClick={() => setExpandedRow(isExpanded ? null : row.id)}
-                      className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition group cursor-pointer"
-                    >
-                      <td className="py-3 px-3 text-center text-slate-500 font-medium">
-                        <div className="flex items-center justify-center gap-1">
-                          <ChevronRight className={`w-3 h-3 transition-transform ${isExpanded ? 'rotate-90 text-indigo-500' : 'text-slate-400'}`} />
-                          <span>{row.sn || idx + 1}</span>
-                        </div>
-                      </td>
-                      <td className="py-3 px-3 font-bold text-slate-900 dark:text-white uppercase whitespace-nowrap">
-                        {row.month}
-                      </td>
-                      <td className="py-3 px-3 font-semibold text-slate-900 dark:text-white">
-                        <div className="flex items-center gap-2">
-                          <span>{row.supplier}</span>
-                          {row.invoicesCount && (
-                            <span className="bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-400 text-[10px] px-2 py-0.2 rounded-full font-bold">
-                              {row.invoicesCount} invoices
-                            </span>
+              </thead>
+              <tbody key={`${activeSubTab}-${isGrouped ? 'grp' : 'flat'}`} className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                {filteredRecords.length === 0 ? (
+                  <tr>
+                    <td colSpan={11} className="py-12 text-center text-slate-400 dark:text-slate-500">
+                      <div className="max-w-md mx-auto space-y-2">
+                        <p className="font-semibold text-sm text-slate-700 dark:text-slate-300">
+                          {hasActiveFilters ? 'No Purchase Records Matching Filters' : 'No Purchase Records Recorded Yet'}
+                        </p>
+                        <p className="text-xs">
+                          {hasActiveFilters
+                            ? 'Try resetting your Excel column filters or search term to see records.'
+                            : 'Import your purchase Excel/CSV file, sync from NOC portal, or click "+ Record Bill" to enter bills.'}
+                        </p>
+                        <div className="pt-2 flex items-center justify-center gap-2">
+                          {hasActiveFilters ? (
+                            <button
+                              type="button"
+                              onClick={handleClearAllFilters}
+                              className="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-1.5 rounded-xl text-xs font-bold shadow-xs transition cursor-pointer"
+                            >
+                              Reset All Filters
+                            </button>
+                          ) : (
+                            <button
+                              onClick={onOpenImportModal}
+                              className="bg-[#0c192c] hover:bg-[#132540] text-white px-4 py-1.5 rounded-xl text-xs font-bold shadow-xs transition"
+                            >
+                              Import Purchase Excel
+                            </button>
                           )}
                         </div>
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono font-bold text-slate-800 dark:text-slate-200 tabular-nums">
-                        {row.baseRate ? `Rs. ${row.baseRate.toFixed(2)}` : '-'}
-                      </td>
-                      <td className="py-3 px-3">
-                        <span
-                          className={`inline-block px-2.5 py-0.5 rounded-md text-[11px] font-bold ${
-                            row.product === 'Petrol'
-                              ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800'
-                              : 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
+                      </div>
+                    </td>
+                  </tr>
+                ) : isGrouped ? (
+                  groupedInvoiceRows.map((grp, idx) => {
+                    const isMulti = grp.rows.length > 1;
+                    const row = grp.rows[0];
+                    const isExpanded = Boolean(expandedGroups[grp.key]);
+                    const isNeg = grp.taxableAmount < 0 || grp.rows.every((r) => Boolean(r.isDebitNote));
+
+                    return (
+                      <React.Fragment key={`${grp.key}-${idx}`}>
+                        <tr
+                          onClick={isMulti ? () => toggleGroup(grp.key) : undefined}
+                          className={`hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition group ${
+                            isMulti ? 'cursor-pointer bg-slate-50/40 dark:bg-slate-800/20' : ''
                           }`}
                         >
-                          {row.product}
-                        </span>
+                          <td className="py-1.5 px-2.5 text-center text-slate-500 font-medium">
+                            <div className="inline-flex items-center gap-1">
+                              {isMulti &&
+                                (isExpanded ? (
+                                  <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+                                ) : (
+                                  <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
+                                ))}
+                              <span>{!isMulti && row.sn ? row.sn : idx + 1}</span>
+                            </div>
+                          </td>
+                          <td className="py-1.5 px-2.5">
+                            {(() => {
+                              const { bs, ad } = formatRegisterDualDates(row.nepaliDate, row.date);
+                              return (
+                                <div className="leading-tight font-mono whitespace-nowrap">
+                                  <div className="font-semibold text-slate-900 dark:text-white">{bs || ad || row.month || '-'}</div>
+                                  {bs && ad && (
+                                    <div className="text-[10px] text-slate-500 dark:text-slate-400">{ad}</div>
+                                  )}
+                                </div>
+                              );
+                            })()}
+                          </td>
+                          <td className="py-1.5 px-2.5 font-medium italic text-slate-700 dark:text-slate-300">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span>{row.chalanNo || row.nocInvoiceNo || '-'}</span>
+                              {isMulti && (
+                                <span className="not-italic px-1.5 py-0.5 rounded-md bg-slate-200/80 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-[10px] font-bold">
+                                  {grp.rows.length} lines
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-1.5 px-2.5 font-semibold text-slate-900 dark:text-white">
+                            {row.supplier || 'Nepal Oil Corporation'}
+                          </td>
+                          <td className="py-1.5 px-2.5 font-mono text-slate-600 dark:text-slate-400">
+                            {row.pan || '-'}
+                          </td>
+                          <td className="py-1.5 px-2.5">
+                            {isMulti ? (
+                              <div className="flex flex-wrap items-center gap-1">
+                                {grp.productBreakdown.map((pb) => (
+                                  <span
+                                    key={pb.product}
+                                    className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                                      pb.product === 'Petrol' || pb.product === 'MS'
+                                        ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800'
+                                        : pb.product === 'Diesel' || pb.product === 'HSD'
+                                        ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
+                                        : 'bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800'
+                                    }`}
+                                  >
+                                    {pb.product} ({formatLiters(pb.qty)})
+                                  </span>
+                                ))}
+                              </div>
+                            ) : (
+                              <div className="flex flex-col items-start gap-0.5">
+                                <span
+                                  className={`inline-block px-2 py-0.5 rounded-md text-[11px] font-bold ${
+                                    row.product === 'Petrol' || row.product === 'MS'
+                                      ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800'
+                                      : row.product === 'Diesel' || row.product === 'HSD'
+                                      ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
+                                      : 'bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800'
+                                  }`}
+                                >
+                                  {row.product}
+                                </span>
+                                {(() => {
+                                  const detail = getPurchaseProductDetail(row);
+                                  return detail ? (
+                                    <span className="text-[11px] text-slate-500 dark:text-slate-400 leading-tight max-w-[240px]">
+                                      {detail}
+                                    </span>
+                                  ) : null;
+                                })()}
+                              </div>
+                            )}
+                          </td>
+                          <td
+                            className={`py-1.5 px-2.5 text-right font-mono font-bold tabular-nums ${
+                              isNeg ? 'text-rose-600 dark:text-rose-400' : 'text-slate-900 dark:text-white'
+                            }`}
+                          >
+                            {isMulti
+                              ? `${grp.quantityL < 0 ? '-' : ''}${formatLiters(Math.abs(grp.quantityL))}`
+                              : row.isDebitNote || row.taxableAmount < 0
+                              ? `-${formatLiters(Math.abs(row.quantityL))}`
+                              : formatLiters(row.quantityL)}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right font-mono text-slate-700 dark:text-slate-300 tabular-nums">
+                            {isMulti
+                              ? grp.avgRate
+                                ? grp.avgRate.toFixed(4)
+                                : '-'
+                              : row.baseRate
+                              ? row.baseRate.toFixed(4)
+                              : '-'}
+                          </td>
+                          <td
+                            className={`py-1.5 px-2.5 text-right font-mono font-bold tabular-nums ${
+                              isNeg ? 'text-rose-600 dark:text-rose-400' : 'text-slate-900 dark:text-white'
+                            }`}
+                          >
+                            {formatRs(grp.taxableAmount)}
+                          </td>
+                          <td
+                            className={`py-1.5 px-2.5 text-right font-mono tabular-nums ${
+                              isNeg ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-700 dark:text-emerald-400'
+                            }`}
+                          >
+                            {formatRs(grp.vatAmount)}
+                          </td>
+                          <td
+                            className={`py-1.5 px-2.5 text-right font-mono font-bold tabular-nums ${
+                              isNeg ? 'text-rose-600 dark:text-rose-400' : 'text-indigo-700 dark:text-indigo-300'
+                            }`}
+                          >
+                            {formatRs(grp.taxableAmount + grp.vatAmount)}
+                          </td>
+                        </tr>
+                        {isMulti &&
+                          isExpanded &&
+                          grp.rows.map((subRow, subIdx) => (
+                            <tr
+                              key={`${subRow.id}-sub-${subIdx}`}
+                              className="bg-slate-50/70 dark:bg-slate-900/50 text-[11px]"
+                            >
+                              <td className="py-1 px-2.5 text-center text-slate-400">↳</td>
+                              <td className="py-1 px-2.5">
+                                {(() => {
+                                  const { bs, ad } = formatRegisterDualDates(subRow.nepaliDate, subRow.date);
+                                  return (
+                                    <div className="leading-tight font-mono whitespace-nowrap text-slate-600 dark:text-slate-300">
+                                      <div>{bs || ad || subRow.month || '-'}</div>
+                                      {bs && ad && <div className="text-[10px] text-slate-400">{ad}</div>}
+                                    </div>
+                                  );
+                                })()}
+                              </td>
+                              <td className="py-1 px-2.5 font-mono text-slate-500 italic">{subRow.chalanNo || subRow.nocInvoiceNo || '-'}</td>
+                              <td className="py-1 px-2.5 text-slate-600 dark:text-slate-400">{subRow.supplier || 'Nepal Oil Corporation'}</td>
+                              <td className="py-1 px-2.5 font-mono text-slate-500">{subRow.pan || '-'}</td>
+                              <td className="py-1 px-2.5">
+                                <div className="flex flex-col items-start gap-0.5">
+                                  <span
+                                    className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                                      subRow.product === 'Petrol' || subRow.product === 'MS'
+                                        ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800'
+                                        : subRow.product === 'Diesel' || subRow.product === 'HSD'
+                                        ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
+                                        : 'bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800'
+                                    }`}
+                                  >
+                                    {subRow.product}
+                                  </span>
+                                  {(() => {
+                                    const detail = getPurchaseProductDetail(subRow);
+                                    return detail ? (
+                                      <span className="text-[10px] text-slate-500 dark:text-slate-400 leading-tight max-w-[240px]">
+                                        {detail}
+                                      </span>
+                                    ) : null;
+                                  })()}
+                                </div>
+                              </td>
+                              <td
+                                className={`py-1 px-2.5 text-right font-mono tabular-nums ${
+                                  subRow.isDebitNote || subRow.taxableAmount < 0 ? 'text-rose-600' : 'text-slate-700 dark:text-slate-300'
+                                }`}
+                              >
+                                {subRow.isDebitNote || subRow.taxableAmount < 0
+                                  ? `-${formatLiters(Math.abs(subRow.quantityL))}`
+                                  : formatLiters(subRow.quantityL)}
+                              </td>
+                              <td className="py-1 px-2.5 text-right font-mono text-slate-500 tabular-nums">
+                                {subRow.baseRate ? subRow.baseRate.toFixed(4) : '-'}
+                              </td>
+                              <td
+                                className={`py-1 px-2.5 text-right font-mono tabular-nums ${
+                                  subRow.isDebitNote || subRow.taxableAmount < 0 ? 'text-rose-600' : 'text-slate-700 dark:text-slate-300'
+                                }`}
+                              >
+                                {formatRs(subRow.taxableAmount)}
+                              </td>
+                              <td
+                                className={`py-1 px-2.5 text-right font-mono tabular-nums ${
+                                  subRow.isDebitNote || subRow.taxableAmount < 0 ? 'text-rose-600' : 'text-emerald-600 dark:text-emerald-400'
+                                }`}
+                              >
+                                {formatRs(subRow.vatAmount)}
+                              </td>
+                              <td
+                                className={`py-1 px-2.5 text-right font-mono font-semibold tabular-nums ${
+                                  subRow.isDebitNote || subRow.taxableAmount < 0 ? 'text-rose-600' : 'text-indigo-700 dark:text-indigo-300'
+                                }`}
+                              >
+                                {formatRs(subRow.taxableAmount + subRow.vatAmount)}
+                              </td>
+                            </tr>
+                          ))}
+                      </React.Fragment>
+                    );
+                  })
+                ) : (
+                  filteredRecords.map((row, idx) => (
+                    <tr
+                      key={`${row.id}-${idx}`}
+                      className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition group"
+                    >
+                      <td className="py-1.5 px-2.5 text-center text-slate-500 font-medium">
+                        {row.sn || idx + 1}
                       </td>
-                      <td className="py-3 px-3 text-right font-mono font-bold text-slate-900 dark:text-white tabular-nums">
-                        Rs. {formatRs(row.taxableAmount)}
+                      <td className="py-1.5 px-2.5">
+                        {(() => {
+                          const { bs, ad } = formatRegisterDualDates(row.nepaliDate, row.date);
+                          return (
+                            <div className="leading-tight font-mono whitespace-nowrap">
+                              <div className="font-semibold text-slate-900 dark:text-white">{bs || ad || row.month || '-'}</div>
+                              {bs && ad && (
+                                <div className="text-[10px] text-slate-500 dark:text-slate-400">{ad}</div>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </td>
-                      <td className="py-3 px-3 text-right font-mono text-slate-700 dark:text-slate-300 tabular-nums">
-                        Rs. {formatRs(row.vatAmount)}
+                      <td className="py-1.5 px-2.5 font-medium italic text-slate-700 dark:text-slate-300">
+                        {row.chalanNo || row.nocInvoiceNo || '-'}
                       </td>
-                      <td className="py-3 px-3 text-right font-mono font-bold text-slate-900 dark:text-white tabular-nums">
-                        Rs. {formatRs(row.grossPurchase)}
+                      <td className="py-1.5 px-2.5 font-semibold text-slate-900 dark:text-white">
+                        {row.supplier || 'Nepal Oil Corporation'}
+                      </td>
+                      <td className="py-1.5 px-2.5 font-mono text-slate-600 dark:text-slate-400">
+                        {row.pan || '-'}
+                      </td>
+                      <td className="py-1.5 px-2.5">
+                        <div className="flex flex-col items-start gap-0.5">
+                          <span
+                            className={`inline-block px-2 py-0.5 rounded-md text-[11px] font-bold ${
+                              row.product === 'Petrol' || row.product === 'MS'
+                                ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800'
+                                : row.product === 'Diesel' || row.product === 'HSD'
+                                ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
+                                : 'bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800'
+                            }`}
+                          >
+                            {row.product}
+                          </span>
+                          {(() => {
+                            const detail = getPurchaseProductDetail(row);
+                            return detail ? (
+                              <span className="text-[11px] text-slate-500 dark:text-slate-400 leading-tight max-w-[240px]">
+                                {detail}
+                              </span>
+                            ) : null;
+                          })()}
+                        </div>
+                      </td>
+                      <td
+                        className={`py-1.5 px-2.5 text-right font-mono font-bold tabular-nums ${
+                          row.isDebitNote || row.taxableAmount < 0
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-slate-900 dark:text-white'
+                        }`}
+                      >
+                        {row.isDebitNote || row.taxableAmount < 0
+                          ? `-${formatLiters(Math.abs(row.quantityL))}`
+                          : formatLiters(row.quantityL)}
+                      </td>
+                      <td className="py-1.5 px-2.5 text-right font-mono text-slate-700 dark:text-slate-300 tabular-nums">
+                        {row.baseRate ? row.baseRate.toFixed(4) : '-'}
+                      </td>
+                      <td
+                        className={`py-1.5 px-2.5 text-right font-mono font-bold tabular-nums ${
+                          row.isDebitNote || row.taxableAmount < 0
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-slate-900 dark:text-white'
+                        }`}
+                      >
+                        {formatRs(row.taxableAmount)}
+                      </td>
+                      <td
+                        className={`py-1.5 px-2.5 text-right font-mono tabular-nums ${
+                          row.isDebitNote || row.taxableAmount < 0
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-emerald-700 dark:text-emerald-400'
+                        }`}
+                      >
+                        {formatRs(row.vatAmount)}
+                      </td>
+                      <td
+                        className={`py-1.5 px-2.5 text-right font-mono font-bold tabular-nums ${
+                          row.isDebitNote || row.taxableAmount < 0
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-indigo-700 dark:text-indigo-300'
+                        }`}
+                      >
+                        {formatRs(row.taxableAmount + row.vatAmount)}
                       </td>
                     </tr>
-                    {isExpanded && (
-                      <tr className="bg-slate-50/50 dark:bg-slate-800/20">
-                        <td colSpan={8} className="p-3 text-xs">
-                          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 flex flex-wrap items-center justify-between gap-4 text-slate-600 dark:text-slate-300">
-                            <div>
-                              <span className="text-slate-400 block text-[10px] uppercase font-bold">INVOICE / CHALAN REF</span>
-                              <span className="font-mono font-bold text-slate-900 dark:text-white">{row.chalanNo || 'NOC Sales Invoice'}</span>
+                  ))
+                )}
+              </tbody>
+            </table>
+          ) : (
+            <table className="w-full text-left text-xs border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 text-[10px] font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wider">
+                  <th className="py-1.5 px-2.5 w-14 text-center">S.NO.</th>
+                  <th className="py-1.5 px-2.5">
+                    {viewMode === 'month' ? 'NEPALI MONTH' : 'SUPPLIER NAME (PARTICULARS)'}
+                  </th>
+                  <th className="py-1.5 px-2.5">
+                    {viewMode === 'month' ? (isGrouped ? 'SUPPLIERS' : 'PRODUCT') : 'SUPPLIER PAN/VAT'}
+                  </th>
+                  <th className="py-1.5 px-2.5 text-center">INVOICES</th>
+                  {viewMode === 'supplier' && <th className="py-1.5 px-2.5">LAST DATE (BS/AD)</th>}
+                  <th className="py-1.5 px-2.5">PRODUCT BREAKDOWN</th>
+                  <th className="py-1.5 px-2.5 text-right">QUANTITY (LTR)</th>
+                  <th className="py-1.5 px-2.5 text-right">AVG RATE (RS.)</th>
+                  <th className="py-1.5 px-2.5 text-right">TAXABLE AMT (RS.)</th>
+                  <th className="py-1.5 px-2.5 text-right">VAT (13%) (RS.)</th>
+                  <th className="py-1.5 px-2.5 text-right">NET AMT (RS.)</th>
+                </tr>
+              </thead>
+              <tbody
+                key={`${activeSubTab}-${viewMode}-${isGrouped ? 'grp' : 'split'}`}
+                className="divide-y divide-slate-100 dark:divide-slate-800/80"
+              >
+                {(viewMode === 'month' ? groupedMonthRows : groupedSupplierRows).length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={viewMode === 'supplier' ? 11 : 10}
+                      className="py-10 text-center text-slate-400 dark:text-slate-500"
+                    >
+                      No purchase records to group for the current selection.
+                    </td>
+                  </tr>
+                ) : (
+                  (viewMode === 'month' ? groupedMonthRows : groupedSupplierRows).map((grp, idx) => {
+                    const isExpanded = Boolean(expandedGroups[grp.key]);
+                    const colCount = viewMode === 'supplier' ? 11 : 10;
+                    return (
+                      <React.Fragment key={grp.key}>
+                        <tr
+                          onClick={() => toggleGroup(grp.key)}
+                          className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition cursor-pointer"
+                        >
+                          <td className="py-1.5 px-2.5 text-center text-slate-500 font-medium">
+                            <div className="inline-flex items-center gap-1">
+                              {isExpanded ? (
+                                <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+                              ) : (
+                                <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
+                              )}
+                              <span>{idx + 1}</span>
                             </div>
-                            <div>
-                              <span className="text-slate-400 block text-[10px] uppercase font-bold">BRANCH / DEPOT</span>
-                              <span>{row.depot || 'Bagmati Provincial Office'}</span>
+                          </td>
+                          <td className="py-1.5 px-2.5 font-bold text-slate-900 dark:text-white">
+                            {grp.label}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-slate-600 dark:text-slate-400 font-mono">
+                            {viewMode === 'month' ? grp.secondaryLabel : grp.pan || '-'}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-center">
+                            <span className="inline-block px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[11px] font-bold">
+                              {grp.invoiceCount}
+                            </span>
+                          </td>
+                          {viewMode === 'supplier' && (
+                            <td className="py-1.5 px-2.5">
+                              {(() => {
+                                const { bs, ad } = formatRegisterDualDates(grp.lastDate, grp.lastAdDate);
+                                return (
+                                  <div className="leading-tight font-mono whitespace-nowrap">
+                                    <div className="font-medium text-slate-800 dark:text-slate-200">{bs || ad || '-'}</div>
+                                    {bs && ad && <div className="text-[10px] text-slate-500 dark:text-slate-400">{ad}</div>}
+                                  </div>
+                                );
+                              })()}
+                            </td>
+                          )}
+                          <td className="py-1.5 px-2.5">
+                            <div className="flex flex-wrap items-center gap-1">
+                              {grp.productBreakdown.map((pb) => (
+                                <span
+                                  key={pb.product}
+                                  className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                                    pb.product === 'Petrol' || pb.product === 'MS'
+                                      ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800'
+                                      : pb.product === 'Diesel' || pb.product === 'HSD'
+                                      ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
+                                      : 'bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800'
+                                  }`}
+                                >
+                                  {pb.product}: {formatLiters(pb.qty)} L
+                                </span>
+                              ))}
                             </div>
-                            {row.tankerNo ? (
-                              <div>
-                                <span className="text-slate-400 block text-[10px] uppercase font-bold">TANKER VEHICLE NO</span>
-                                <span className="font-mono font-bold">{row.tankerNo}</span>
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                            {formatLiters(grp.quantityL)}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right font-mono text-slate-600 dark:text-slate-400 tabular-nums">
+                            {grp.avgRate ? grp.avgRate.toFixed(4) : '-'}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                            {formatRs(grp.taxableAmount)}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
+                            {formatRs(grp.vatAmount)}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right font-mono font-bold text-indigo-700 dark:text-indigo-300 tabular-nums">
+                            {formatRs(grp.totalAmount)}
+                          </td>
+                        </tr>
+                        {isExpanded && (
+                          <tr>
+                            <td colSpan={colCount} className="bg-slate-50/80 dark:bg-slate-950/40 p-2.5">
+                              <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden bg-white dark:bg-slate-900">
+                                <table className="w-full text-left text-[11px] border-collapse">
+                                  <thead>
+                                    <tr className="bg-slate-100/80 dark:bg-slate-800/80 text-[10px] font-bold text-slate-500 uppercase tracking-wider border-b border-slate-200 dark:border-slate-700">
+                                      <th className="py-1.5 px-2.5">Date (BS/AD)</th>
+                                      <th className="py-1.5 px-2.5">Bill / Invoice No</th>
+                                      <th className="py-1.5 px-2.5">Supplier</th>
+                                      <th className="py-1.5 px-2.5">Product</th>
+                                      <th className="py-1.5 px-2.5 text-right">Qty (Ltr)</th>
+                                      <th className="py-1.5 px-2.5 text-right">Rate</th>
+                                      <th className="py-1.5 px-2.5 text-right">Taxable</th>
+                                      <th className="py-1.5 px-2.5 text-right">VAT</th>
+                                      <th className="py-1.5 px-2.5 text-right">Net Amt</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                                    {grp.rows.map((sub, subIdx) => (
+                                      <tr key={`${sub.id}-exp-${subIdx}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
+                                        <td className="py-1 px-2.5">
+                                          {(() => {
+                                            const { bs, ad } = formatRegisterDualDates(sub.nepaliDate, sub.date);
+                                            return (
+                                              <div className="leading-tight font-mono whitespace-nowrap">
+                                                <div className="font-medium text-slate-800 dark:text-slate-200">{bs || ad || sub.month || '-'}</div>
+                                                {bs && ad && <div className="text-[10px] text-slate-400">{ad}</div>}
+                                              </div>
+                                            );
+                                          })()}
+                                        </td>
+                                        <td className="py-1 px-2.5 font-mono italic text-slate-700 dark:text-slate-300">
+                                          {sub.chalanNo || sub.nocInvoiceNo || '-'}
+                                        </td>
+                                        <td className="py-1 px-2.5 text-slate-700 dark:text-slate-300">
+                                          {sub.supplier || 'Nepal Oil Corporation'}
+                                        </td>
+                                        <td className="py-1 px-2.5">
+                                          <span className="font-semibold text-slate-800 dark:text-slate-200">{sub.product}</span>
+                                          {getPurchaseProductDetail(sub) && (
+                                            <span className="ml-1.5 text-[10px] text-slate-500">
+                                              ({getPurchaseProductDetail(sub)})
+                                            </span>
+                                          )}
+                                        </td>
+                                        <td className={`py-1 px-2.5 text-right font-mono tabular-nums ${sub.isDebitNote || sub.taxableAmount < 0 ? 'text-rose-600' : ''}`}>
+                                          {sub.isDebitNote || sub.taxableAmount < 0
+                                            ? `-${formatLiters(Math.abs(sub.quantityL))}`
+                                            : formatLiters(sub.quantityL)}
+                                        </td>
+                                        <td className="py-1 px-2.5 text-right font-mono text-slate-500 tabular-nums">
+                                          {sub.baseRate ? sub.baseRate.toFixed(4) : '-'}
+                                        </td>
+                                        <td className={`py-1 px-2.5 text-right font-mono font-semibold tabular-nums ${sub.isDebitNote || sub.taxableAmount < 0 ? 'text-rose-600' : ''}`}>
+                                          {formatRs(sub.taxableAmount)}
+                                        </td>
+                                        <td className={`py-1 px-2.5 text-right font-mono tabular-nums ${sub.isDebitNote || sub.taxableAmount < 0 ? 'text-rose-600' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                                          {formatRs(sub.vatAmount)}
+                                        </td>
+                                        <td className={`py-1 px-2.5 text-right font-mono font-semibold tabular-nums ${sub.isDebitNote || sub.taxableAmount < 0 ? 'text-rose-600' : 'text-indigo-700 dark:text-indigo-300'}`}>
+                                          {formatRs(sub.taxableAmount + sub.vatAmount)}
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
                               </div>
-                            ) : null}
-                            <div>
-                              <span className="text-slate-400 block text-[10px] uppercase font-bold">DELIVERED VOLUME</span>
-                              <span className="font-mono font-bold text-emerald-600">{row.quantityL.toLocaleString()} Liters</span>
-                            </div>
-                          </div>
-                        </td>
-                      </tr>
-                    )}
-                  </React.Fragment>
-                );
-              })
-              )}
-            </tbody>
-          </table>
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          )}
         </div>
       </div>
+      )}
+
+      {/* Clear Purchase Register Confirmation Modal */}
+      {isClearConfirmOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs animate-in fade-in duration-150">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2.5 rounded-xl bg-rose-100 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400 shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                  Delete Purchase Register?
+                </h3>
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">
+                  This will permanently remove all <strong>{records.length}</strong> purchase voucher(s) for <strong>{company.name}</strong>. Your Sales Register and station settings will not be affected.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setIsClearConfirmOpen(false)}
+                className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onClearAll();
+                  setIsClearConfirmOpen(false);
+                }}
+                className="px-4 py-2 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white shadow-xs transition cursor-pointer"
+              >
+                Yes, Delete All ({records.length})
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <NepalCalendarModal
         isOpen={isCalendarModalOpen}

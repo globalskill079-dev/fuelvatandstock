@@ -1,18 +1,24 @@
 import React, { useState, useEffect } from 'react';
 import { Company } from '../types';
 import { AppTheme } from './TopHeader';
+import { downloadSpasExtensionZip } from '../utils/spasExtensionPack';
 import { 
   X, 
   Palette, 
-  Percent, 
   Building2, 
   RotateCcw, 
   Check, 
-  Fuel, 
   ExternalLink,
   Settings2,
   Calendar,
-  RefreshCw
+  RefreshCw,
+  Server,
+  Eye,
+  EyeOff,
+  Copy,
+  Save,
+  ClipboardPaste,
+  Puzzle
 } from 'lucide-react';
 
 interface SettingsModalProps {
@@ -25,6 +31,8 @@ interface SettingsModalProps {
   onSelectCompany: (id: string) => void;
   onOpenAddStation: () => void;
   onEditStation?: (company: Company) => void;
+  onSaveStation?: (company: Company) => void;
+  onOpenSalesImport?: () => void;
   onOpenCalendarModal?: () => void;
   onPullRemotePumps?: () => void;
   onResetData: () => void;
@@ -40,11 +48,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSelectCompany,
   onOpenAddStation,
   onEditStation,
+  onSaveStation,
+  onOpenSalesImport,
   onOpenCalendarModal,
   onPullRemotePumps,
   onResetData,
 }) => {
   const [confirmReset, setConfirmReset] = useState(false);
+  const [softwareUrl, setSoftwareUrl] = useState(activeCompany.softwareHostUrl || '');
+  const [softwareUser, setSoftwareUser] = useState(activeCompany.softwareUsername || '');
+  const [softwarePass, setSoftwarePass] = useState(activeCompany.softwarePassword || '');
+  const [showSoftwarePass, setShowSoftwarePass] = useState(false);
+  const [copiedField, setCopiedField] = useState<string | null>(null);
+  const [savedPortalNotice, setSavedPortalNotice] = useState(false);
+
+  useEffect(() => {
+    setSoftwareUrl(activeCompany.softwareHostUrl || '');
+    setSoftwareUser(activeCompany.softwareUsername || '');
+    setSoftwarePass(activeCompany.softwarePassword || '');
+    setSavedPortalNotice(false);
+  }, [activeCompany.id, activeCompany.softwareHostUrl, activeCompany.softwareUsername, activeCompany.softwarePassword, isOpen]);
 
   useEffect(() => {
     if (!isOpen) {
@@ -59,6 +82,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose]);
+
+  const handleCopy = (label: string, val: string) => {
+    if (!val) return;
+    navigator.clipboard?.writeText(val);
+    setCopiedField(label);
+    setTimeout(() => setCopiedField(null), 1500);
+  };
+
+  const handleSavePortalCredentials = () => {
+    if (!onSaveStation || !activeCompany.id) return;
+    onSaveStation({
+      ...activeCompany,
+      softwareLinked: Boolean(softwareUrl.trim()),
+      softwareHostUrl: softwareUrl.trim(),
+      softwareUsername: softwareUser.trim(),
+      softwarePassword: softwarePass.trim(),
+    });
+    setSavedPortalNotice(true);
+    setTimeout(() => setSavedPortalNotice(false), 2500);
+  };
 
   if (!isOpen) return null;
 
@@ -98,6 +141,148 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         {/* Scrollable Body */}
         <div className="p-6 space-y-6 overflow-y-auto flex-1">
+
+        {/* Section 0: Software Sales VAT Register Link & Login */}
+        {activeCompany.id && (
+          <div className="bg-[#f0f9ff] dark:bg-sky-950/25 border-2 border-[#bae6fd] dark:border-sky-800/60 rounded-2xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sky-200/70 dark:border-sky-800/50 pb-2.5">
+              <div className="flex items-center gap-2">
+                <Server className="w-4 h-4 text-sky-600 dark:text-sky-400" />
+                <div>
+                  <span className="text-xs font-black uppercase tracking-wider text-sky-950 dark:text-sky-200 block">
+                    Sales VAT Register Portal Link &amp; Software Login
+                  </span>
+                  <span className="text-[11px] text-slate-600 dark:text-slate-400">
+                    Active Pump: <strong className="text-slate-900 dark:text-white">{activeCompany.name}</strong>
+                  </span>
+                </div>
+              </div>
+              {softwareUrl.trim() && (
+                <a
+                  href={softwareUrl.trim().startsWith('http') ? softwareUrl.trim() : `http://${softwareUrl.trim()}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-[11px] font-bold transition shadow-xs"
+                >
+                  <span>Open Portal Link</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              )}
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">
+                Sales VAT Register Portal URL
+              </label>
+              <input
+                type="url"
+                value={softwareUrl}
+                onChange={(e) => setSoftwareUrl(e.target.value)}
+                placeholder="http://spas.taradigitalsolution.com.np:1176/phatkeshworioilstoreui/ft/irdcompliance/salesvatregister"
+                className="w-full bg-white dark:bg-slate-900 border border-sky-200 dark:border-sky-800 rounded-xl px-3 py-2 text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:border-sky-500"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  Software Username
+                </label>
+                <div className="relative">
+                  <input
+                    type="text"
+                    value={softwareUser}
+                    onChange={(e) => setSoftwareUser(e.target.value)}
+                    placeholder="admin"
+                    className="w-full bg-white dark:bg-slate-900 border border-sky-200 dark:border-sky-800 rounded-xl pl-3 pr-9 py-2 text-xs font-mono font-semibold text-slate-900 dark:text-white focus:outline-none focus:border-sky-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleCopy('user', softwareUser)}
+                    title="Copy username"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-sky-600 p-1 cursor-pointer"
+                  >
+                    {copiedField === 'user' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  Software Password
+                </label>
+                <div className="relative">
+                  <input
+                    type={showSoftwarePass ? 'text' : 'password'}
+                    value={softwarePass}
+                    onChange={(e) => setSoftwarePass(e.target.value)}
+                    placeholder="Password"
+                    className="w-full bg-white dark:bg-slate-900 border border-sky-200 dark:border-sky-800 rounded-xl pl-3 pr-16 py-2 text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:border-sky-500"
+                  />
+                  <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setShowSoftwarePass(!showSoftwarePass)}
+                      title={showSoftwarePass ? 'Hide password' : 'Show password'}
+                      className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 p-1 cursor-pointer"
+                    >
+                      {showSoftwarePass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleCopy('pass', softwarePass)}
+                      title="Copy password"
+                      className="text-slate-400 hover:text-sky-600 p-1 cursor-pointer"
+                    >
+                      {copiedField === 'pass' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div className="flex items-center gap-2">
+                {onSaveStation && (
+                  <button
+                    type="button"
+                    onClick={handleSavePortalCredentials}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-sky-500 dark:hover:bg-sky-400 text-white dark:text-slate-950 text-xs font-bold transition cursor-pointer"
+                  >
+                    {savedPortalNotice ? <Check className="w-3.5 h-3.5 text-emerald-400 dark:text-slate-950" /> : <Save className="w-3.5 h-3.5" />}
+                    <span>{savedPortalNotice ? 'Portal Credentials Saved' : 'Save Portal Link & Login'}</span>
+                  </button>
+                )}
+              </div>
+
+              {onOpenSalesImport && (
+                <button
+                  type="button"
+                  onClick={onOpenSalesImport}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition shadow-xs cursor-pointer"
+                >
+                  <ClipboardPaste className="w-3.5 h-3.5" />
+                  <span>Paste / Import Copied Sales Data</span>
+                </button>
+              )}
+            </div>
+
+            <div className="pt-2.5 border-t border-sky-200/70 dark:border-sky-800/50 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="text-[11px] text-slate-700 dark:text-slate-300 leading-snug">
+                <strong className="text-sky-950 dark:text-sky-200 block">Auto-Fill SPAS Filters, Download Itemwise &amp; Catch Excel (v2.2.5)</strong>
+                Load in <code>chrome://extensions</code> (Developer Mode → Load unpacked), then refresh this AutoVAT page once (F5) so <strong>Sync SPAS</strong> starts immediately from the 1st of the running Nepali month.
+              </div>
+              <button
+                type="button"
+                onClick={downloadSpasExtensionZip}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold transition shadow-xs shrink-0 cursor-pointer"
+              >
+                <Puzzle className="w-3.5 h-3.5" />
+                <span>Download Extension (.zip)</span>
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Section 1: Color Theme Selector */}
         <div className="space-y-3">

@@ -1,6 +1,13 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Company, PurchaseRecord } from '../types';
-import { simulateNocPortalSync } from '../utils/storageAndExport';
+import {
+  fetchLiveNocPortalSync,
+  getOfflineNocSnapshot,
+  getNepalTodayAdIso,
+  mergeUniquePurchaseRecords,
+  reconcileLiveNocPurchaseRecords,
+} from '../utils/storageAndExport';
+import { mapAdDateToBs, parseFiscalYearStartBsYear } from '../utils/nepalCalendar';
 import { formatRs, formatLiters } from '../utils/vatAndStockCalculations';
 import { 
   X, 
@@ -9,14 +16,12 @@ import {
   ShieldCheck, 
   Calendar, 
   Building2, 
-  KeyRound, 
   Eye, 
   EyeOff, 
-  Fuel, 
   Download, 
-  ArrowRight,
   Database,
-  ExternalLink
+  ExternalLink,
+  AlertCircle
 } from 'lucide-react';
 
 interface NocPortalSyncModalProps {
@@ -24,7 +29,8 @@ interface NocPortalSyncModalProps {
   onClose: () => void;
   activeCompany: Company;
   fiscalYear: string;
-  onSyncComplete: (newChalans: PurchaseRecord[]) => void;
+  existingRecords?: PurchaseRecord[];
+  onSyncComplete: (newChalans: PurchaseRecord[], options?: { replaceSynced?: boolean }) => void;
 }
 
 export const NocPortalSyncModal: React.FC<NocPortalSyncModalProps> = ({
@@ -32,57 +38,136 @@ export const NocPortalSyncModal: React.FC<NocPortalSyncModalProps> = ({
   onClose,
   activeCompany,
   fiscalYear,
+  existingRecords = [],
   onSyncComplete,
 }) => {
   const [depot, setDepot] = useState(activeCompany.depot || 'Bagmati Provincial Office (Thankot)');
   const [syncScope, setSyncScope] = useState<'full_fy' | 'recent'>('full_fy');
   const [portalUsername, setPortalUsername] = useState(activeCompany.portalUsername || activeCompany.code || 'CDEA3001373');
-  const [portalPassword, setPortalPassword] = useState(activeCompany.portalPassword || 'fatkeshwori@123');
+  const [portalPassword, setPortalPassword] = useState(activeCompany.portalPassword || '');
   const [showPassword, setShowPassword] = useState(false);
 
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncStep, setSyncStep] = useState<string>('');
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [syncSource, setSyncSource] = useState<'live_portal' | 'offline_snapshot'>('live_portal');
+  const [latestSyncedBs, setLatestSyncedBs] = useState<string>('');
   const [syncedRecords, setSyncedRecords] = useState<PurchaseRecord[] | null>(null);
+  const autoTriggeredOpenRef = useRef(false);
 
-  if (!isOpen) return null;
+  const todayAd = getNepalTodayAdIso();
+  const todayBsInfo = mapAdDateToBs(todayAd);
+  const fyStartBsYear = parseFiscalYearStartBsYear(fiscalYear) || 2083;
+  const startBsLabel = `${fyStartBsYear}.04.01`;
+  const startAdLabel = fyStartBsYear === 2083 ? '2026-07-17' : `${fyStartBsYear - 57}-07-17`;
+  const endAdLabel = fyStartBsYear === 2083 && todayAd < '2027-07-16' ? todayAd : '2027-07-16';
+  const endBsLabel = fyStartBsYear === 2083 && todayAd < '2027-07-16' ? todayBsInfo.bsDate : `${fyStartBsYear + 1}.03.32`;
 
-  const handleStartSync = async () => {
-    setIsSyncing(true);
-    setSyncStep('Connecting to https://eservice.nepaloil.org.np (Customer: ' + portalUsername + ')...');
+  const runSync = useCallback(
+    async (overrideUser?: string, overridePass?: string, overrideDepot?: string) => {
+      const targetUser = (overrideUser ?? portalUsername).trim();
+      const targetPass = overridePass ?? portalPassword;
+      const targetDepot = overrideDepot ?? depot;
+      if (!targetUser || !targetPass) {
+        setSyncError('Please enter your NOC Customer Code and Portal Password.');
+        return;
+      }
 
-    try {
-      setTimeout(() => {
+      setIsSyncing(true);
+      setSyncError(null);
+      setSyncStep(`Connecting to https://eservice.nepaloil.org.np (Customer: ${targetUser})...`);
+
+      const timer1 = setTimeout(() => {
         setSyncStep('Authenticating session cookie & CSRF tokens with NOC portal...');
       }, 300);
 
-      setTimeout(() => {
-        setSyncStep('Querying /Home/SalesInvoiceReport for Bagmati Provincial Office (Thankot)...');
+      const timer2 = setTimeout(() => {
+        setSyncStep(`Querying /Home/SalesInvoiceReport (${startAdLabel} to ${endAdLabel})...`);
       }, 600);
 
-      const records = await simulateNocPortalSync(activeCompany, fiscalYear, depot, {
-        scope: syncScope,
-        portalUsername,
-        portalPassword,
-        rangeStartBs: '2083.04.01',
-        rangeEndBs: '2084.03.32',
-      });
+      try {
+        const result = await fetchLiveNocPortalSync(activeCompany, fiscalYear, targetDepot, {
+          scope: syncScope,
+          portalUsername: targetUser,
+          portalPassword: targetPass,
+          startAd: startAdLabel,
+          endAd: endAdLabel,
+        });
 
-      setSyncStep('Extracted ' + records.length + ' official NOC fuel purchase chalans with 13% statutory VAT!');
-      setSyncedRecords(records);
-    } catch (err) {
-      console.error('NOC sync error:', err);
-      alert('Failed to connect to NOC Dealer Portal. Please check credentials.');
-    } finally {
-      setIsSyncing(false);
+        setSyncSource(result.source);
+        setLatestSyncedBs(result.latestDateBs);
+        setSyncStep(
+          `Extracted ${result.records.length} live NOC records up to ${result.latestDateBs} (${result.latestDateAd}).`
+        );
+        setSyncedRecords(result.records);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Failed to connect to NOC Dealer Portal.';
+        setSyncError(message);
+        setSyncStep('');
+      } finally {
+        clearTimeout(timer1);
+        clearTimeout(timer2);
+        setIsSyncing(false);
+      }
+    },
+    [activeCompany, fiscalYear, syncScope, portalUsername, portalPassword, depot, startAdLabel, endAdLabel]
+  );
+
+  useEffect(() => {
+    if (!isOpen) {
+      autoTriggeredOpenRef.current = false;
+      return;
     }
+    const nextDepot = activeCompany.depot || 'Bagmati Provincial Office (Thankot)';
+    const nextUser = activeCompany.portalUsername || activeCompany.code || '';
+    const nextPass = activeCompany.portalPassword || '';
+    setDepot(nextDepot);
+    setPortalUsername(nextUser);
+    setPortalPassword(nextPass);
+    setSyncError(null);
+    setSyncStep('');
+    setSyncedRecords(null);
+    setSyncScope('full_fy');
+
+    if (!autoTriggeredOpenRef.current && nextUser && nextPass) {
+      autoTriggeredOpenRef.current = true;
+      runSync(nextUser, nextPass, nextDepot);
+    }
+    // Intentionally trigger fresh sync once per modal open / station switch
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, activeCompany.id, fiscalYear]);
+
+  if (!isOpen) return null;
+
+  const handleStartSync = () => {
+    runSync();
   };
+
+  const handleLoadOfflineSnapshot = () => {
+    setSyncError(null);
+    const snap = getOfflineNocSnapshot(activeCompany, fiscalYear, syncScope);
+    setSyncSource('offline_snapshot');
+    setLatestSyncedBs(snap.latestDateBs);
+    setSyncedRecords(snap.records);
+  };
+
+  const isFullFyLiveReconcile = syncScope === 'full_fy' && syncSource === 'live_portal';
 
   const handleConfirmImport = () => {
     if (syncedRecords && syncedRecords.length > 0) {
-      onSyncComplete(syncedRecords);
+      onSyncComplete(syncedRecords, { replaceSynced: isFullFyLiveReconcile });
       onClose();
     }
   };
+
+  const mergePreview = syncedRecords
+    ? mergeUniquePurchaseRecords(existingRecords, syncedRecords)
+    : { added: [], skipped: [] };
+  const reconcilePreview =
+    syncedRecords && isFullFyLiveReconcile
+      ? reconcileLiveNocPurchaseRecords(existingRecords, syncedRecords, activeCompany.id, fiscalYear)
+      : null;
+  const addedIdSet = new Set(mergePreview.added.map((r) => r.id));
 
   const totalTaxable = syncedRecords ? syncedRecords.reduce((s, r) => s + r.taxableAmount, 0) : 0;
   const totalVat = syncedRecords ? syncedRecords.reduce((s, r) => s + r.vatAmount, 0) : 0;
@@ -130,10 +215,10 @@ export const NocPortalSyncModal: React.FC<NocPortalSyncModalProps> = ({
               </span>
               <div className="text-sm font-black text-slate-900 dark:text-white font-mono flex items-center gap-2">
                 <Calendar className="w-4 h-4 text-amber-600" />
-                <span>BS: 2083.04.01 → 2084.03.32 (Full 12 Months)</span>
+                <span>BS: {startBsLabel} → {endBsLabel} (Up to Today)</span>
               </div>
               <div className="text-xs text-slate-600 dark:text-slate-400 font-mono">
-                AD: 2026-07-17 → 2027-07-16 · Shrawan 2083 to Ashad 2084
+                AD: {startAdLabel} → {endAdLabel} · {fiscalYear}
               </div>
             </div>
 
@@ -205,6 +290,7 @@ export const NocPortalSyncModal: React.FC<NocPortalSyncModalProps> = ({
                       onChange={(e) => setDepot(e.target.value)}
                       className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2 text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500"
                     >
+                      <option value="Bagmati Provincial Office (Thankot)">Bagmati Provincial Office (Thankot)</option>
                       <option value="Thankot Depot (Kathmandu)">Thankot Depot (Kathmandu)</option>
                       <option value="Amlekhgunj Depot">Amlekhgunj Depot</option>
                       <option value="Biratnagar Depot">Biratnagar Depot</option>
@@ -232,9 +318,9 @@ export const NocPortalSyncModal: React.FC<NocPortalSyncModalProps> = ({
                     >
                       <Database className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
                       <div>
-                        <div className="text-xs font-bold">Full Fiscal Year (2083-04-01 to 2084-03-32)</div>
+                        <div className="text-xs font-bold">Full Fiscal Year ({startBsLabel} to {endBsLabel})</div>
                         <div className="text-[11px] text-slate-500 mt-0.5">
-                          Fetches complete 12-month NOC fuel purchases for Shrawan through Ashad.
+                          Fetches all NOC purchases from FY start through today ({todayBsInfo.bsDate}).
                         </div>
                       </div>
                     </button>
@@ -250,9 +336,9 @@ export const NocPortalSyncModal: React.FC<NocPortalSyncModalProps> = ({
                     >
                       <RefreshCw className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
                       <div>
-                        <div className="text-xs font-bold">Recent Deliveries Only (Quick Sync)</div>
+                        <div className="text-xs font-bold">Recent Deliveries Only (Last 45 Days)</div>
                         <div className="text-[11px] text-slate-500 mt-0.5">
-                          Pulls latest tanker deliveries for the active month.
+                          Pulls latest tanker deliveries up to {todayBsInfo.bsDate}.
                         </div>
                       </div>
                     </button>
@@ -267,6 +353,31 @@ export const NocPortalSyncModal: React.FC<NocPortalSyncModalProps> = ({
                   <div>
                     <span className="font-bold block">Live Portal Synchronization in Progress...</span>
                     <span className="font-mono text-[11px] text-indigo-700 dark:text-indigo-300">{syncStep}</span>
+                  </div>
+                </div>
+              )}
+
+              {/* Live Error Banner + Explicit Offline Snapshot Opt-in */}
+              {syncError && (
+                <div className="p-4 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/80 rounded-xl space-y-2.5 text-xs text-rose-800 dark:text-rose-200">
+                  <div className="flex items-start gap-2.5">
+                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                    <div>
+                      <span className="font-bold block">Live NOC Portal Sync Could Not Complete</span>
+                      <p className="mt-0.5 text-[11px] leading-relaxed">{syncError}</p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-rose-200/70 dark:border-rose-800/50">
+                    <span className="text-[11px] text-rose-700 dark:text-rose-300">
+                      Need historical entries while live portal access is unavailable?
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleLoadOfflineSnapshot}
+                      className="px-3 py-1 rounded-lg bg-white dark:bg-slate-900 border border-rose-300 dark:border-rose-700 text-rose-700 dark:text-rose-300 font-bold text-[11px] hover:bg-rose-100/60 transition cursor-pointer"
+                    >
+                      Load Offline Snapshot (up to 2083.07.23)
+                    </button>
                   </div>
                 </div>
               )}
@@ -287,26 +398,45 @@ export const NocPortalSyncModal: React.FC<NocPortalSyncModalProps> = ({
                   type="button"
                   disabled={isSyncing}
                   onClick={handleStartSync}
-                  className="flex items-center gap-2 bg-[#0c192c] hover:bg-[#132540] text-white px-6 py-2.5 rounded-xl text-xs font-bold transition shadow-xs disabled:opacity-50"
+                  className="flex items-center gap-2 bg-[#0c192c] hover:bg-[#132540] text-white px-6 py-2.5 rounded-xl text-xs font-bold transition shadow-xs disabled:opacity-50 cursor-pointer"
                 >
                   <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
-                  <span>{isSyncing ? 'Extracting Records...' : 'Login & Extract NOC Records (2083-04-01 to 2084-03-32)'}</span>
+                  <span>{isSyncing ? 'Extracting Records...' : `Login & Extract NOC Records (${startBsLabel} → ${endBsLabel})`}</span>
                 </button>
               </div>
             </div>
           ) : (
             <div className="space-y-4">
               {/* Success Notification Bar */}
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-xl">
-                <div className="flex items-center gap-2.5 text-xs text-emerald-900 dark:text-emerald-200 font-bold">
-                  <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+              <div
+                className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-xl border ${
+                  syncSource === 'live_portal'
+                    ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800'
+                    : 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800'
+                }`}
+              >
+                <div
+                  className={`flex items-center gap-2.5 text-xs font-bold ${
+                    syncSource === 'live_portal'
+                      ? 'text-emerald-900 dark:text-emerald-200'
+                      : 'text-amber-900 dark:text-amber-200'
+                  }`}
+                >
+                  <CheckCircle2
+                    className={`w-5 h-5 shrink-0 ${
+                      syncSource === 'live_portal' ? 'text-emerald-600' : 'text-amber-600'
+                    }`}
+                  />
                   <span>
-                    Successfully extracted {syncedRecords.length} fuel product lines across {new Set(syncedRecords.map(r => r.chalanNo)).size} tanker consignments from NOC Portal for FY 2083-084!
+                    {syncSource === 'live_portal'
+                      ? `Live NOC Portal sync retrieved ${syncedRecords.length} records up to ${latestSyncedBs || endBsLabel}.`
+                      : `Loaded Offline Snapshot: ${syncedRecords.length} cached records up to ${latestSyncedBs || '2083.07.23'} (historical reference).`}
                   </span>
                 </div>
                 <button
+                  type="button"
                   onClick={() => setSyncedRecords(null)}
-                  className="text-xs text-slate-600 dark:text-slate-300 hover:underline font-semibold"
+                  className="text-xs text-slate-600 dark:text-slate-300 hover:underline font-semibold cursor-pointer"
                 >
                   Re-configure Sync
                 </button>
@@ -362,13 +492,19 @@ export const NocPortalSyncModal: React.FC<NocPortalSyncModalProps> = ({
                       <th className="py-2.5 px-3 text-right">Taxable Amount</th>
                       <th className="py-2.5 px-3 text-right">Vat Amount</th>
                       <th className="py-2.5 px-3 text-right">Net Amount</th>
+                      <th className="py-2.5 px-3 text-center">Status</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono">
                     {syncedRecords.map((r) => {
-                      const itemName = r.notes?.includes('MS') 
-                        ? 'MS - Petrol - BS VI' 
-                        : (r.notes?.includes('HSD') ? 'HSD - Diesel - BS VI' : (r.product === 'Petrol' ? 'MS - Petrol - BS VI' : 'HSD - Diesel - BS VI'));
+                      const isPetrol = r.product === 'MS' || r.product === 'Petrol';
+                      const isDiesel = r.product === 'HSD' || r.product === 'Diesel';
+                      const itemName = isPetrol
+                        ? 'MS - Petrol - BS VI'
+                        : isDiesel
+                        ? 'HSD - Diesel - BS VI'
+                        : r.productDetail || r.product || 'Other';
+                      const isNew = addedIdSet.has(r.id);
                       return (
                         <tr key={r.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                           <td className="py-2 px-3 text-slate-700 dark:text-slate-300 font-sans whitespace-nowrap">
@@ -381,9 +517,11 @@ export const NocPortalSyncModal: React.FC<NocPortalSyncModalProps> = ({
                           <td className="py-2 px-3 font-sans whitespace-nowrap">
                             <span
                               className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                                r.product === 'MS' || r.product === 'Petrol'
+                                isPetrol
                                   ? 'bg-teal-50 text-teal-700 border border-teal-200 dark:bg-teal-950/60 dark:text-teal-300'
-                                  : 'bg-amber-50 text-amber-800 border border-amber-200 dark:bg-amber-950/60 dark:text-amber-300'
+                                  : isDiesel
+                                  ? 'bg-amber-50 text-amber-800 border border-amber-200 dark:bg-amber-950/60 dark:text-amber-300'
+                                  : 'bg-purple-50 text-purple-700 border border-purple-200 dark:bg-purple-950/60 dark:text-purple-300'
                               }`}
                             >
                               {itemName}
@@ -404,6 +542,17 @@ export const NocPortalSyncModal: React.FC<NocPortalSyncModalProps> = ({
                           <td className="py-2 px-3 text-right font-bold text-slate-900 dark:text-white">
                             {r.grossPurchase.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                           </td>
+                          <td className="py-2 px-3 text-center font-sans whitespace-nowrap">
+                            {isNew ? (
+                              <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300">
+                                New
+                              </span>
+                            ) : (
+                              <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-500 border border-slate-200 dark:bg-slate-800 dark:text-slate-400">
+                                Already Recorded
+                              </span>
+                            )}
+                          </td>
                         </tr>
                       );
                     })}
@@ -414,7 +563,11 @@ export const NocPortalSyncModal: React.FC<NocPortalSyncModalProps> = ({
               {/* Commit Actions */}
               <div className="flex items-center justify-between pt-2">
                 <span className="text-xs text-slate-500">
-                  Ready to commit into official Purchase Register and Fuel Stock Ledger.
+                  {reconcilePreview
+                    ? `Full FY Sync: ${syncedRecords.length} verified NOC record(s) ready · ${mergePreview.added.length} new/updated, replacing ${reconcilePreview.replacedSyncedCount} previously synced record(s).`
+                    : mergePreview.added.length > 0
+                    ? `${mergePreview.added.length} new purchase(s) ready to add · ${mergePreview.skipped.length} duplicate(s) skipped by date, fuel & quantity.`
+                    : `All ${syncedRecords.length} NOC record(s) are already recorded in Purchase Register.`}
                 </span>
 
                 <div className="flex items-center gap-2">
@@ -428,10 +581,16 @@ export const NocPortalSyncModal: React.FC<NocPortalSyncModalProps> = ({
                   <button
                     type="button"
                     onClick={handleConfirmImport}
-                    className="flex items-center gap-2 bg-[#059669] hover:bg-[#047857] text-white px-6 py-2.5 rounded-xl text-xs font-bold transition shadow-xs"
+                    className="flex items-center gap-2 bg-[#059669] hover:bg-[#047857] text-white px-6 py-2.5 rounded-xl text-xs font-bold transition shadow-xs cursor-pointer"
                   >
                     <Download className="w-4 h-4" />
-                    <span>Record All {syncedRecords.length} Chalans to Purchase Register</span>
+                    <span>
+                      {isFullFyLiveReconcile
+                        ? `Apply & Reconcile ${syncedRecords.length} Verified NOC Records`
+                        : mergePreview.added.length > 0
+                        ? `Record ${mergePreview.added.length} New Chalan(s)${mergePreview.skipped.length > 0 ? ` (Skip ${mergePreview.skipped.length} Duplicates)` : ''}`
+                        : `Verify & Close (${mergePreview.skipped.length} Already Recorded)`}
+                    </span>
                   </button>
                 </div>
               </div>

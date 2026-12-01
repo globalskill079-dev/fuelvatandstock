@@ -11,13 +11,22 @@ import {
   Search, 
   ExternalLink,
   ChevronDown,
+  ChevronRight,
   Layers,
   FileText,
   X,
   Trash2,
-  AlertTriangle
+  AlertTriangle,
+  RefreshCw
 } from 'lucide-react';
-import { exportSalesRegisterToExcel, downloadSampleSalesTemplate } from '../utils/storageAndExport';
+import { exportSalesRegisterToExcel, downloadSampleSalesTemplate, compareBillNumbersChronologically } from '../utils/storageAndExport';
+import { getRunningNepaliMonthAdBounds, formatRegisterDualDates } from '../utils/nepalCalendar';
+import {
+  groupRowsByInvoice,
+  groupRowsByMonth,
+  groupRowsByParty,
+  GroupedSummaryRow,
+} from '../utils/registerGrouping';
 import { NepalCalendarModal } from './NepalCalendarModal';
 import { ExcelColumnHeader } from './ExcelColumnHeader';
 
@@ -27,6 +36,8 @@ interface SalesRegisterViewProps {
   fiscalYear: string;
   onOpenManualEntry: () => void;
   onOpenImportModal: () => void;
+  onSyncSpasItemwise?: () => void;
+  isSyncingSpas?: boolean;
   onDeleteRecord: (id: string) => void;
   onClearAll: () => void;
 }
@@ -37,22 +48,41 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
   fiscalYear,
   onOpenManualEntry,
   onOpenImportModal,
-  onDeleteRecord,
+  onSyncSpasItemwise,
+  isSyncingSpas,
   onClearAll,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
-  const [activeSubTab, setActiveSubTab] = useState<'fuel' | 'other'>('fuel');
+  const [activeSubTab, setActiveSubTab] = useState<'all' | 'fuel' | 'other'>('all');
+  const [showReturnsInTable, setShowReturnsInTable] = useState<boolean>(false);
   const [viewMode, setViewMode] = useState<'invoices' | 'month' | 'customer'>('invoices');
   const [isGrouped, setIsGrouped] = useState<boolean>(true);
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [isCalendarModalOpen, setIsCalendarModalOpen] = useState<boolean>(false);
   const [isClearConfirmOpen, setIsClearConfirmOpen] = useState<boolean>(false);
 
-  // Excel-style interactive sorting and column filtering state
-  const [sortKey, setSortKey] = useState<string | null>('sn');
-  const [sortDir, setSortDir] = useState<'asc' | 'desc' | null>('asc');
+  const toggleGroup = (key: string) => {
+    setExpandedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  // Excel-style interactive sorting and column filtering state (default: latest date first)
+  const [sortKey, setSortKey] = useState<string | null>('nepaliDate');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc' | null>('desc');
   const [columnFilters, setColumnFilters] = useState<Record<string, Set<string> | null>>({});
 
-  const handleSort = (key: string) => {
+  const getProductOrderRank = (product?: string): number => {
+    const p = (product || '').trim().toUpperCase();
+    if (p === 'PETROL' || p === 'MS') return 0;
+    if (p === 'DIESEL' || p === 'HSD') return 1;
+    return 2;
+  };
+
+  const handleSort = (key: string, explicitDir?: 'asc' | 'desc') => {
+    if (explicitDir) {
+      setSortKey(key);
+      setSortDir(explicitDir);
+      return;
+    }
     if (sortKey === key) {
       if (sortDir === 'asc') setSortDir('desc');
       else if (sortDir === 'desc') {
@@ -79,8 +109,8 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
   const handleClearAllFilters = () => {
     setColumnFilters({});
     setSearchTerm('');
-    setSortKey('sn');
-    setSortDir('asc');
+    setSortKey('nepaliDate');
+    setSortDir('desc');
   };
 
   // Distinct filter values derived from the dataset
@@ -103,11 +133,16 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
       const p = r.product || 'Other';
       counts[p] = (counts[p] || 0) + 1;
     });
-    return Object.entries(counts).map(([val, count]) => ({
-      value: val,
-      label: val,
-      count,
-    }));
+    return Object.entries(counts)
+      .map(([val, count]) => ({
+        value: val,
+        label: val,
+        count,
+      }))
+      .sort((a, b) => {
+        const rankDiff = getProductOrderRank(a.value) - getProductOrderRank(b.value);
+        return rankDiff !== 0 ? rankDiff : a.value.localeCompare(b.value);
+      });
   }, [records]);
 
   const uniquePans = React.useMemo(() => {
@@ -125,14 +160,20 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
 
   // Filtered & Sorted records
   const filteredRecords = React.useMemo(() => {
+    const hasExplicitProductFilter = Boolean(columnFilters.product && columnFilters.product.size > 0);
     let result = records.filter((rec) => {
-      const isFuelProduct =
-        rec.product === 'Petrol' ||
-        rec.product === 'Diesel' ||
-        rec.product === 'MS' ||
-        rec.product === 'HSD';
-      if (activeSubTab === 'fuel' && !isFuelProduct) return false;
-      if (activeSubTab === 'other' && isFuelProduct) return false;
+      const isReturn = Boolean(rec.isCreditNote || rec.taxableAmount < 0);
+      if (!showReturnsInTable && isReturn) return false;
+
+      if (!hasExplicitProductFilter) {
+        const isFuelProduct =
+          rec.product === 'Petrol' ||
+          rec.product === 'Diesel' ||
+          rec.product === 'MS' ||
+          rec.product === 'HSD';
+        if (activeSubTab === 'fuel' && !isFuelProduct) return false;
+        if (activeSubTab === 'other' && isFuelProduct) return false;
+      }
 
       // Global search
       if (searchTerm.trim()) {
@@ -140,9 +181,11 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
         const matchBill = rec.billNo.toLowerCase().includes(term);
         const matchCustomer = rec.customer.toLowerCase().includes(term);
         const matchPan = rec.customerPan?.toLowerCase().includes(term);
-        const matchNepaliDate = rec.nepaliDate.toLowerCase().includes(term);
+        const matchNepaliDate = (rec.nepaliDate || '').toLowerCase().includes(term);
+        const matchAdDate = (rec.date || '').toLowerCase().includes(term) || formatRegisterDualDates(rec.nepaliDate, rec.date).ad.toLowerCase().includes(term);
         const matchProduct = rec.product.toLowerCase().includes(term);
-        if (!matchBill && !matchCustomer && !matchPan && !matchNepaliDate && !matchProduct) return false;
+        const matchDetail = (rec.productDetail || rec.notes || '').toLowerCase().includes(term);
+        if (!matchBill && !matchCustomer && !matchPan && !matchNepaliDate && !matchAdDate && !matchProduct && !matchDetail) return false;
       }
 
       // Column filters
@@ -166,15 +209,29 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
         if (sortKey === 'sn') {
           cmp = (a.sn || 0) - (b.sn || 0);
         } else if (sortKey === 'nepaliDate') {
-          cmp = (a.nepaliDate || '').localeCompare(b.nepaliDate || '');
+          const da = formatRegisterDualDates(a.nepaliDate, a.date);
+          const db = formatRegisterDualDates(b.nepaliDate, b.date);
+          cmp = da.bs.localeCompare(db.bs) || da.ad.localeCompare(db.ad);
+          if (cmp === 0) cmp = compareBillNumbersChronologically(a.billNo, b.billNo);
+          if (cmp === 0) cmp = (a.sn || 0) - (b.sn || 0);
         } else if (sortKey === 'billNo') {
-          cmp = (a.billNo || '').localeCompare(b.billNo || '', undefined, { numeric: true });
+          cmp = compareBillNumbersChronologically(a.billNo, b.billNo);
         } else if (sortKey === 'customer') {
           cmp = (a.customer || '').localeCompare(b.customer || '');
         } else if (sortKey === 'customerPan') {
           cmp = (a.customerPan || '').localeCompare(b.customerPan || '');
         } else if (sortKey === 'product') {
-          cmp = (a.product || '').localeCompare(b.product || '');
+          const rankCmp = getProductOrderRank(a.product) - getProductOrderRank(b.product);
+          const prodCmp = rankCmp !== 0 ? rankCmp : (a.product || '').localeCompare(b.product || '');
+          if (prodCmp !== 0) {
+            return sortDir === 'asc' ? prodCmp : -prodCmp;
+          }
+          // Within the same product group, always keep latest date on top
+          const da = formatRegisterDualDates(a.nepaliDate, a.date);
+          const db = formatRegisterDualDates(b.nepaliDate, b.date);
+          const dateDesc = db.bs.localeCompare(da.bs) || db.ad.localeCompare(da.ad);
+          if (dateDesc !== 0) return dateDesc;
+          return compareBillNumbersChronologically(b.billNo, a.billNo);
         } else if (sortKey === 'quantityL') {
           cmp = a.quantityL - b.quantityL;
         } else if (sortKey === 'rate') {
@@ -183,16 +240,21 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
           cmp = a.taxableAmount - b.taxableAmount;
         } else if (sortKey === 'vatAmount') {
           cmp = a.vatAmount - b.vatAmount;
+        } else if (sortKey === 'netAmount') {
+          cmp = (a.taxableAmount + a.vatAmount) - (b.taxableAmount + b.vatAmount);
         }
         return sortDir === 'asc' ? cmp : -cmp;
       });
     }
 
     return result;
-  }, [records, activeSubTab, searchTerm, columnFilters, sortKey, sortDir]);
+  }, [records, activeSubTab, showReturnsInTable, searchTerm, columnFilters, sortKey, sortDir]);
 
-  // Subtotals for filtered records
-  const totalsQuantity = filteredRecords.reduce((s, r) => s + r.quantityL, 0);
+  // Subtotals for filtered records (Net: regular sales minus sales returns/credit notes)
+  const totalsQuantity = filteredRecords.reduce(
+    (s, r) => s + (r.isCreditNote || r.taxableAmount < 0 ? -Math.abs(r.quantityL) : r.quantityL),
+    0
+  );
   const totalsTaxable = filteredRecords.reduce((s, r) => s + r.taxableAmount, 0);
   const totalsVat = filteredRecords.reduce((s, r) => s + r.vatAmount, 0);
   const totalsGross = totalsTaxable + totalsVat;
@@ -215,8 +277,84 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
   const petrolVolume = petrolSalesVol;
   const petrolNet = petrolSalesVol - petrolReturnVol;
 
-  const fuelInvoicesCount = records.filter((r) => r.product === 'Petrol' || r.product === 'Diesel' || r.product === 'MS' || r.product === 'HSD').length;
-  const otherInvoicesCount = records.length - fuelInvoicesCount;
+  const tablePool = showReturnsInTable ? records : regularSales;
+  const fuelInvoicesCount = tablePool.filter((r) => r.product === 'Petrol' || r.product === 'Diesel' || r.product === 'MS' || r.product === 'HSD').length;
+  const otherInvoicesCount = tablePool.length - fuelInvoicesCount;
+
+  const salesGroupingAdapter = React.useMemo(
+    () => ({
+      getId: (r: SalesRecord) => r.id,
+      getBillNo: (r: SalesRecord) => r.billNo || '',
+      getPartyName: (r: SalesRecord) => r.customer || 'Cash Customer',
+      getPartyPan: (r: SalesRecord) => r.customerPan || '-',
+      getProduct: (r: SalesRecord) => r.product || 'Other',
+      getNepaliDate: (r: SalesRecord) => r.nepaliDate || '',
+      getAdDate: (r: SalesRecord) => r.date || '',
+      getSignedQty: (r: SalesRecord) =>
+        r.isCreditNote || r.taxableAmount < 0 ? -Math.abs(r.quantityL) : r.quantityL,
+      getTaxable: (r: SalesRecord) => r.taxableAmount,
+      getVat: (r: SalesRecord) => r.vatAmount,
+    }),
+    []
+  );
+
+  const groupedInvoiceRows = React.useMemo<GroupedSummaryRow<SalesRecord>[]>(() => {
+    if (viewMode !== 'invoices' || !isGrouped) return [];
+    return groupRowsByInvoice(filteredRecords, salesGroupingAdapter);
+  }, [viewMode, isGrouped, filteredRecords, salesGroupingAdapter]);
+
+  const groupedMonthRows = React.useMemo<GroupedSummaryRow<SalesRecord>[]>(() => {
+    if (viewMode !== 'month') return [];
+    return groupRowsByMonth(filteredRecords, salesGroupingAdapter, !isGrouped);
+  }, [viewMode, isGrouped, filteredRecords, salesGroupingAdapter]);
+
+  const groupedCustomerRows = React.useMemo<GroupedSummaryRow<SalesRecord>[]>(() => {
+    if (viewMode !== 'customer') return [];
+    return groupRowsByParty(filteredRecords, salesGroupingAdapter, !isGrouped, 'Cash Customer');
+  }, [viewMode, isGrouped, filteredRecords, salesGroupingAdapter]);
+
+  const returnByOrigBill = React.useMemo(() => {
+    const map = new Map<string, SalesRecord>();
+    creditNotes.forEach((cn) => {
+      const ref = (cn.originalInvoiceRef || '').trim().toUpperCase();
+      if (ref && ref !== '-') map.set(ref, cn);
+    });
+    return map;
+  }, [creditNotes]);
+
+  const getSalesProductDetail = (row: SalesRecord): string => {
+    const isGenericNote = (txt: string) =>
+      /^(auto-captured from spas|spas import|excel import|manual entry|spas sales return|noc high speed diesel bulk supply|ref:\s*)/i.test(
+        txt.trim()
+      );
+    const cleanedNote =
+      row.notes && !isGenericNote(row.notes)
+        ? row.notes
+            .split('·')
+            .map((p) => p.trim())
+            .filter((p) => p && !isGenericNote(p) && p.toLowerCase() !== row.product.toLowerCase())
+            .join(' · ')
+        : '';
+
+    const parts: string[] = [];
+    if (row.productDetail && row.productDetail.trim().toLowerCase() !== row.product.toLowerCase()) {
+      parts.push(row.productDetail.trim());
+    }
+    if (cleanedNote && !parts.some((p) => p.toLowerCase() === cleanedNote.toLowerCase())) {
+      parts.push(cleanedNote);
+    }
+
+    const linkedReturn = !row.isCreditNote ? returnByOrigBill.get((row.billNo || '').trim().toUpperCase()) : undefined;
+    if (linkedReturn) {
+      const retNote = linkedReturn.notes && !isGenericNote(linkedReturn.notes) ? ` (${linkedReturn.notes})` : '';
+      const retTag = `Returned: ${linkedReturn.billNo}${retNote}`;
+      if (!parts.some((p) => p.includes(linkedReturn.billNo))) {
+        parts.push(retTag);
+      }
+    }
+
+    return parts.join(' · ');
+  };
 
   return (
     <div className="space-y-4">
@@ -347,8 +485,21 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
           </span>
         </div>
 
-        {/* Action Buttons: Import, Export, Invoices/Month/Customer, Grouped */}
+        {/* Action Buttons: Sync SPAS, Import, Export, Invoices/Month/Customer, Grouped */}
         <div className="flex items-center gap-2 flex-wrap">
+          {company.softwareHostUrl && onSyncSpasItemwise && (
+            <button
+              type="button"
+              onClick={onSyncSpasItemwise}
+              disabled={isSyncingSpas}
+              title={`Sync SPAS from start of running Nepali month (${getRunningNepaliMonthAdBounds(fiscalYear).bsStart} → ${getRunningNepaliMonthAdBounds(fiscalYear).bsEnd})`}
+              className="flex items-center gap-1.5 bg-sky-600 hover:bg-sky-700 disabled:opacity-70 text-white px-3.5 py-1.5 rounded-xl text-xs font-bold transition shadow-xs cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isSyncingSpas ? 'animate-spin' : ''}`} />
+              <span>{isSyncingSpas ? 'Syncing SPAS...' : 'Sync SPAS'}</span>
+            </button>
+          )}
+
           <div className="relative group">
             <button
               onClick={onOpenImportModal}
@@ -374,8 +525,10 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
           {/* Group View Switches */}
           <div className="bg-slate-100 dark:bg-slate-800 p-0.5 rounded-xl flex items-center text-xs font-semibold text-slate-600 dark:text-slate-300 border border-slate-200/60 dark:border-slate-700">
             <button
+              type="button"
               onClick={() => setViewMode('invoices')}
-              className={`flex items-center gap-1 px-2.5 py-1 rounded-lg transition ${
+              title="View invoice register"
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-lg transition cursor-pointer ${
                 viewMode === 'invoices' ? 'bg-white dark:bg-slate-900 text-slate-950 dark:text-white shadow-xs font-bold' : ''
               }`}
             >
@@ -383,8 +536,10 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
               <span>Invoices</span>
             </button>
             <button
+              type="button"
               onClick={() => setViewMode('month')}
-              className={`flex items-center gap-1 px-2.5 py-1 rounded-lg transition ${
+              title="Group sales by Nepali fiscal month"
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-lg transition cursor-pointer ${
                 viewMode === 'month' ? 'bg-white dark:bg-slate-900 text-slate-950 dark:text-white shadow-xs font-bold' : ''
               }`}
             >
@@ -392,8 +547,10 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
               <span>Month</span>
             </button>
             <button
+              type="button"
               onClick={() => setViewMode('customer')}
-              className={`flex items-center gap-1 px-2.5 py-1 rounded-lg transition ${
+              title="Group sales by customer / buyer"
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-lg transition cursor-pointer ${
                 viewMode === 'customer' ? 'bg-white dark:bg-slate-900 text-slate-950 dark:text-white shadow-xs font-bold' : ''
               }`}
             >
@@ -403,8 +560,14 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
 
           {/* Grouped Button */}
           <button
+            type="button"
             onClick={() => setIsGrouped(!isGrouped)}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition shadow-xs ${
+            title={
+              viewMode === 'invoices'
+                ? 'Toggle consolidation of multi-line invoices sharing the same bill number'
+                : 'Toggle between combined group rows (ON) and product-split breakdown rows (OFF)'
+            }
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition shadow-xs cursor-pointer ${
               isGrouped
                 ? 'bg-[#0c192c] text-white'
                 : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
@@ -418,10 +581,25 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
 
       {/* Sub-bar: Fuel Sales / Other Sales & Search Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            onClick={() => setActiveSubTab('all')}
+            className={`flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+              activeSubTab === 'all'
+                ? 'bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+            }`}
+          >
+            <span>All</span>
+            <span className="bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 text-[11px] px-2 py-0.2 rounded-full font-bold">
+              {tablePool.length}
+            </span>
+          </button>
+
           <button
             onClick={() => setActiveSubTab('fuel')}
-            className={`flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-bold transition ${
+            className={`flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
               activeSubTab === 'fuel'
                 ? 'bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white shadow-xs'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
@@ -435,7 +613,7 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
 
           <button
             onClick={() => setActiveSubTab('other')}
-            className={`flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-bold transition ${
+            className={`flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
               activeSubTab === 'other'
                 ? 'bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white shadow-xs'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
@@ -446,6 +624,22 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
               {otherInvoicesCount}
             </span>
           </button>
+
+          {creditNotes.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowReturnsInTable(!showReturnsInTable)}
+              title="Sales Returns are tracked in Return Register. Toggle to include/exclude negative credit notes in this table."
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer ${
+                showReturnsInTable
+                  ? 'bg-rose-50 dark:bg-rose-950/50 border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300'
+                  : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+              }`}
+            >
+              <ArrowLeftRight className="w-3 h-3" />
+              <span>{showReturnsInTable ? `Showing Returns (${creditNotes.length})` : `Invoices Only (Excl. ${creditNotes.length} Returns)`}</span>
+            </button>
+          )}
         </div>
 
         {/* Search & Open Software */}
@@ -489,7 +683,13 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
           <div className="flex items-center gap-3">
             <span className="text-slate-900 dark:text-white uppercase tracking-wider">TOTALS</span>
             <span className="text-[11px] font-normal text-slate-500 font-sans">
-              ({filteredRecords.length} of {records.length} records shown)
+              {viewMode === 'month'
+                ? `(${groupedMonthRows.length} month ${isGrouped ? 'groups' : 'product rows'} · ${filteredRecords.length} of ${tablePool.length} ${showReturnsInTable ? 'records' : 'invoices'})`
+                : viewMode === 'customer'
+                ? `(${groupedCustomerRows.length} customer ${isGrouped ? 'groups' : 'product rows'} · ${filteredRecords.length} of ${tablePool.length} ${showReturnsInTable ? 'records' : 'invoices'})`
+                : isGrouped && groupedInvoiceRows.length !== filteredRecords.length
+                ? `(${groupedInvoiceRows.length} invoices · ${filteredRecords.length} of ${tablePool.length} lines shown)`
+                : `(${filteredRecords.length} of ${tablePool.length} ${showReturnsInTable ? 'records' : 'invoices'} shown)`}
             </span>
             {hasActiveFilters && (
               <button
@@ -519,216 +719,668 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs border-collapse">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 text-[10px] font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wider">
-                <th className="py-2.5 px-3 w-16 text-center">
-                  <ExcelColumnHeader
-                    title="S.NO."
-                    columnKey="sn"
-                    align="center"
-                    currentSortKey={sortKey}
-                    currentSortDir={sortDir}
-                    onSort={handleSort}
-                    isNumeric
-                  />
-                </th>
-                <th className="py-2.5 px-3">
-                  <ExcelColumnHeader
-                    title="DATE (BS/AD)"
-                    columnKey="nepaliDate"
-                    currentSortKey={sortKey}
-                    currentSortDir={sortDir}
-                    onSort={handleSort}
-                  />
-                </th>
-                <th className="py-2.5 px-3">
-                  <ExcelColumnHeader
-                    title="BILL / INVOICE NO"
-                    columnKey="billNo"
-                    currentSortKey={sortKey}
-                    currentSortDir={sortDir}
-                    onSort={handleSort}
-                  />
-                </th>
-                <th className="py-2.5 px-3">
-                  <ExcelColumnHeader
-                    title="BUYER NAME (PARTICULARS)"
-                    columnKey="customer"
-                    currentSortKey={sortKey}
-                    currentSortDir={sortDir}
-                    onSort={handleSort}
-                    uniqueValues={uniqueBuyers}
-                    selectedFilterValues={columnFilters.customer}
-                    onFilterChange={(v) => handleFilterChange('customer', v)}
-                  />
-                </th>
-                <th className="py-2.5 px-3">
-                  <ExcelColumnHeader
-                    title="BUYER PAN/VAT"
-                    columnKey="customerPan"
-                    currentSortKey={sortKey}
-                    currentSortDir={sortDir}
-                    onSort={handleSort}
-                    uniqueValues={uniquePans}
-                    selectedFilterValues={columnFilters.customerPan}
-                    onFilterChange={(v) => handleFilterChange('customerPan', v)}
-                  />
-                </th>
-                <th className="py-2.5 px-3">
-                  <ExcelColumnHeader
-                    title="PRODUCT"
-                    columnKey="product"
-                    currentSortKey={sortKey}
-                    currentSortDir={sortDir}
-                    onSort={handleSort}
-                    uniqueValues={uniqueProducts}
-                    selectedFilterValues={columnFilters.product}
-                    onFilterChange={(v) => handleFilterChange('product', v)}
-                  />
-                </th>
-                <th className="py-2.5 px-3 text-right">
-                  <ExcelColumnHeader
-                    title="QUANTITY (LTR)"
-                    columnKey="quantityL"
-                    align="right"
-                    currentSortKey={sortKey}
-                    currentSortDir={sortDir}
-                    onSort={handleSort}
-                    isNumeric
-                  />
-                </th>
-                <th className="py-2.5 px-3 text-right">
-                  <ExcelColumnHeader
-                    title="RATE (RS.)"
-                    columnKey="rate"
-                    align="right"
-                    currentSortKey={sortKey}
-                    currentSortDir={sortDir}
-                    onSort={handleSort}
-                    isNumeric
-                  />
-                </th>
-                <th className="py-2.5 px-3 text-right">
-                  <ExcelColumnHeader
-                    title="TAXABLE AMT (RS.)"
-                    columnKey="taxableAmount"
-                    align="right"
-                    currentSortKey={sortKey}
-                    currentSortDir={sortDir}
-                    onSort={handleSort}
-                    isNumeric
-                  />
-                </th>
-                <th className="py-2.5 px-3 text-right">
-                  <ExcelColumnHeader
-                    title="VAT (13%) (RS.)"
-                    columnKey="vatAmount"
-                    align="right"
-                    currentSortKey={sortKey}
-                    currentSortDir={sortDir}
-                    onSort={handleSort}
-                    isNumeric
-                  />
-                </th>
-                <th className="py-2.5 px-2 w-10 text-center">DEL</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-              {filteredRecords.length === 0 ? (
-                <tr>
-                  <td colSpan={11} className="py-12 text-center text-slate-400 dark:text-slate-500">
-                    <div className="max-w-md mx-auto space-y-2">
-                      <p className="font-semibold text-sm text-slate-700 dark:text-slate-300">
-                        {hasActiveFilters ? 'No Sales Records Matching Filters' : 'No Sales Records Recorded Yet'}
-                      </p>
-                      <p className="text-xs">
-                        {hasActiveFilters
-                          ? 'Try resetting your Excel column filters or search term to see records.'
-                          : 'Upload your real billing software Excel/CSV file or click "Record Bill" to enter real invoices.'}
-                      </p>
-                      <div className="pt-2 flex items-center justify-center gap-2">
-                        {hasActiveFilters ? (
-                          <button
-                            type="button"
-                            onClick={handleClearAllFilters}
-                            className="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-1.5 rounded-xl text-xs font-bold shadow-xs transition cursor-pointer"
-                          >
-                            Reset All Filters
-                          </button>
-                        ) : (
-                          <button
-                            onClick={onOpenImportModal}
-                            className="bg-[#0c192c] hover:bg-[#132540] text-white px-4 py-1.5 rounded-xl text-xs font-bold shadow-xs transition"
-                          >
-                            Import Sales Excel
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  </td>
+          {viewMode === 'invoices' ? (
+            <table className="w-full text-left text-xs border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 text-[10px] font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wider">
+                  <th className="py-1.5 px-2.5 w-14 text-center">
+                    <ExcelColumnHeader
+                      title="S.NO."
+                      columnKey="sn"
+                      align="center"
+                      currentSortKey={sortKey}
+                      currentSortDir={sortDir}
+                      onSort={handleSort}
+                      isNumeric
+                    />
+                  </th>
+                  <th className="py-1.5 px-2.5">
+                    <ExcelColumnHeader
+                      title="DATE (BS/AD)"
+                      columnKey="nepaliDate"
+                      currentSortKey={sortKey}
+                      currentSortDir={sortDir}
+                      onSort={handleSort}
+                    />
+                  </th>
+                  <th className="py-1.5 px-2.5">
+                    <ExcelColumnHeader
+                      title="BILL / INVOICE NO"
+                      columnKey="billNo"
+                      currentSortKey={sortKey}
+                      currentSortDir={sortDir}
+                      onSort={handleSort}
+                    />
+                  </th>
+                  <th className="py-1.5 px-2.5">
+                    <ExcelColumnHeader
+                      title="BUYER NAME (PARTICULARS)"
+                      columnKey="customer"
+                      currentSortKey={sortKey}
+                      currentSortDir={sortDir}
+                      onSort={handleSort}
+                      uniqueValues={uniqueBuyers}
+                      selectedFilterValues={columnFilters.customer}
+                      onFilterChange={(v) => handleFilterChange('customer', v)}
+                    />
+                  </th>
+                  <th className="py-1.5 px-2.5">
+                    <ExcelColumnHeader
+                      title="BUYER PAN/VAT"
+                      columnKey="customerPan"
+                      currentSortKey={sortKey}
+                      currentSortDir={sortDir}
+                      onSort={handleSort}
+                      uniqueValues={uniquePans}
+                      selectedFilterValues={columnFilters.customerPan}
+                      onFilterChange={(v) => handleFilterChange('customerPan', v)}
+                    />
+                  </th>
+                  <th className="py-1.5 px-2.5">
+                    <ExcelColumnHeader
+                      title="PRODUCT"
+                      columnKey="product"
+                      currentSortKey={sortKey}
+                      currentSortDir={sortDir}
+                      onSort={handleSort}
+                      uniqueValues={uniqueProducts}
+                      selectedFilterValues={columnFilters.product}
+                      onFilterChange={(v) => handleFilterChange('product', v)}
+                      sortAscLabel="Sort: Petrol → Diesel → Other"
+                      sortDescLabel="Sort: Other → Diesel → Petrol"
+                    />
+                  </th>
+                  <th className="py-1.5 px-2.5 text-right">
+                    <ExcelColumnHeader
+                      title="QUANTITY (LTR)"
+                      columnKey="quantityL"
+                      align="right"
+                      currentSortKey={sortKey}
+                      currentSortDir={sortDir}
+                      onSort={handleSort}
+                      isNumeric
+                    />
+                  </th>
+                  <th className="py-1.5 px-2.5 text-right">
+                    <ExcelColumnHeader
+                      title="RATE (RS.)"
+                      columnKey="rate"
+                      align="right"
+                      currentSortKey={sortKey}
+                      currentSortDir={sortDir}
+                      onSort={handleSort}
+                      isNumeric
+                    />
+                  </th>
+                  <th className="py-1.5 px-2.5 text-right">
+                    <ExcelColumnHeader
+                      title="TAXABLE AMT (RS.)"
+                      columnKey="taxableAmount"
+                      align="right"
+                      currentSortKey={sortKey}
+                      currentSortDir={sortDir}
+                      onSort={handleSort}
+                      isNumeric
+                    />
+                  </th>
+                  <th className="py-1.5 px-2.5 text-right">
+                    <ExcelColumnHeader
+                      title="VAT (13%) (RS.)"
+                      columnKey="vatAmount"
+                      align="right"
+                      currentSortKey={sortKey}
+                      currentSortDir={sortDir}
+                      onSort={handleSort}
+                      isNumeric
+                    />
+                  </th>
+                  <th className="py-1.5 px-2.5 text-right">
+                    <ExcelColumnHeader
+                      title="NET AMT (RS.)"
+                      columnKey="netAmount"
+                      align="right"
+                      currentSortKey={sortKey}
+                      currentSortDir={sortDir}
+                      onSort={handleSort}
+                      isNumeric
+                    />
+                  </th>
                 </tr>
-              ) : (
-                filteredRecords.map((row, idx) => (
-                  <tr
-                    key={row.id}
-                    className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition group"
-                  >
-                    <td className="py-3 px-3 text-center text-slate-500 font-medium">
-                      {row.sn || idx + 1}
-                    </td>
-                    <td className="py-3 px-3 font-semibold text-slate-900 dark:text-white">
-                      {row.nepaliDate}
-                    </td>
-                    <td className="py-3 px-3 font-medium italic text-slate-700 dark:text-slate-300">
-                      {row.billNo}
-                    </td>
-                    <td className="py-3 px-3 font-semibold text-slate-900 dark:text-white">
-                      {row.customer}
-                    </td>
-                    <td className="py-3 px-3 font-mono text-slate-600 dark:text-slate-400">
-                      {row.customerPan || '-'}
-                    </td>
-                    <td className="py-3 px-3">
-                      <span
-                        className={`inline-block px-2.5 py-0.5 rounded-md text-[11px] font-bold ${
-                          row.product === 'Petrol' || row.product === 'MS'
-                            ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800'
-                            : row.product === 'Diesel' || row.product === 'HSD'
-                            ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
-                            : 'bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800'
-                        }`}
-                      >
-                        {row.product}
-                      </span>
-                    </td>
-                    <td className="py-3 px-3 text-right font-mono font-bold text-slate-900 dark:text-white tabular-nums">
-                      {formatLiters(row.quantityL)}
-                    </td>
-                    <td className="py-3 px-3 text-right font-mono text-slate-700 dark:text-slate-300 tabular-nums">
-                      {row.rate.toFixed(4)}
-                    </td>
-                    <td className="py-3 px-3 text-right font-mono font-bold text-slate-900 dark:text-white tabular-nums">
-                      {formatRs(row.taxableAmount)}
-                    </td>
-                    <td className="py-3 px-3 text-right font-mono text-slate-700 dark:text-slate-300 tabular-nums">
-                      {formatRs(row.vatAmount)}
-                    </td>
-                    <td className="py-3 px-2 text-center">
-                      <button
-                        type="button"
-                        onClick={() => onDeleteRecord(row.id)}
-                        title={`Delete voucher ${row.billNo}`}
-                        className="p-1.5 rounded-lg text-slate-300 dark:text-slate-600 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+              </thead>
+              <tbody key={`${activeSubTab}-${isGrouped ? 'grp' : 'flat'}`} className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                {filteredRecords.length === 0 ? (
+                  <tr>
+                    <td colSpan={11} className="py-12 text-center text-slate-400 dark:text-slate-500">
+                      <div className="max-w-md mx-auto space-y-2">
+                        <p className="font-semibold text-sm text-slate-700 dark:text-slate-300">
+                          {hasActiveFilters ? 'No Sales Records Matching Filters' : 'No Sales Records Recorded Yet'}
+                        </p>
+                        <p className="text-xs">
+                          {hasActiveFilters
+                            ? 'Try resetting your Excel column filters or search term to see records.'
+                            : 'Upload your real billing software Excel/CSV file or click "Record Bill" to enter real invoices.'}
+                        </p>
+                        <div className="pt-2 flex items-center justify-center gap-2">
+                          {hasActiveFilters ? (
+                            <button
+                              type="button"
+                              onClick={handleClearAllFilters}
+                              className="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-1.5 rounded-xl text-xs font-bold shadow-xs transition cursor-pointer"
+                            >
+                              Reset All Filters
+                            </button>
+                          ) : (
+                            <button
+                              onClick={onOpenImportModal}
+                              className="bg-[#0c192c] hover:bg-[#132540] text-white px-4 py-1.5 rounded-xl text-xs font-bold shadow-xs transition"
+                            >
+                              Import Sales Excel
+                            </button>
+                          )}
+                        </div>
+                      </div>
                     </td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+                ) : isGrouped ? (
+                  groupedInvoiceRows.map((grp, idx) => {
+                    const isMulti = grp.rows.length > 1;
+                    const row = grp.rows[0];
+                    const isExpanded = Boolean(expandedGroups[grp.key]);
+                    const isNeg = grp.taxableAmount < 0 || grp.rows.every((r) => r.isCreditNote);
+
+                    return (
+                      <React.Fragment key={`${grp.key}-${idx}`}>
+                        <tr
+                          onClick={isMulti ? () => toggleGroup(grp.key) : undefined}
+                          className={`hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition group ${
+                            isMulti ? 'cursor-pointer bg-slate-50/40 dark:bg-slate-800/20' : ''
+                          }`}
+                        >
+                          <td className="py-1.5 px-2.5 text-center text-slate-500 font-medium">
+                            <div className="inline-flex items-center gap-1">
+                              {isMulti &&
+                                (isExpanded ? (
+                                  <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+                                ) : (
+                                  <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
+                                ))}
+                              <span>{!isMulti && row.sn ? row.sn : idx + 1}</span>
+                            </div>
+                          </td>
+                          <td className="py-1.5 px-2.5">
+                            {(() => {
+                              const { bs, ad } = formatRegisterDualDates(row.nepaliDate, row.date);
+                              return (
+                                <div className="leading-tight font-mono whitespace-nowrap">
+                                  <div className="font-semibold text-slate-900 dark:text-white">{bs || ad || '-'}</div>
+                                  {bs && ad && (
+                                    <div className="text-[10px] text-slate-500 dark:text-slate-400">{ad}</div>
+                                  )}
+                                </div>
+                              );
+                            })()}
+                          </td>
+                          <td className="py-1.5 px-2.5 font-medium italic text-slate-700 dark:text-slate-300">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span>{row.billNo}</span>
+                              {isMulti && (
+                                <span className="not-italic px-1.5 py-0.5 rounded-md bg-slate-200/80 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-[10px] font-bold">
+                                  {grp.rows.length} lines
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-1.5 px-2.5 font-semibold text-slate-900 dark:text-white">
+                            {row.customer}
+                          </td>
+                          <td className="py-1.5 px-2.5 font-mono text-slate-600 dark:text-slate-400">
+                            {row.customerPan || '-'}
+                          </td>
+                          <td className="py-1.5 px-2.5">
+                            {isMulti ? (
+                              <div className="flex flex-wrap items-center gap-1">
+                                {grp.productBreakdown.map((pb) => (
+                                  <span
+                                    key={pb.product}
+                                    className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                                      pb.product === 'Petrol' || pb.product === 'MS'
+                                        ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800'
+                                        : pb.product === 'Diesel' || pb.product === 'HSD'
+                                        ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
+                                        : 'bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800'
+                                    }`}
+                                  >
+                                    {pb.product} ({formatLiters(pb.qty)})
+                                  </span>
+                                ))}
+                              </div>
+                            ) : (
+                              <div className="flex flex-col items-start gap-0.5">
+                                <span
+                                  className={`inline-block px-2 py-0.5 rounded-md text-[11px] font-bold ${
+                                    row.product === 'Petrol' || row.product === 'MS'
+                                      ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800'
+                                      : row.product === 'Diesel' || row.product === 'HSD'
+                                      ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
+                                      : 'bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800'
+                                  }`}
+                                >
+                                  {row.product}
+                                </span>
+                                {(() => {
+                                  const detail = getSalesProductDetail(row);
+                                  return detail ? (
+                                    <span className="text-[11px] text-slate-500 dark:text-slate-400 leading-tight max-w-[220px]">
+                                      {detail}
+                                    </span>
+                                  ) : null;
+                                })()}
+                              </div>
+                            )}
+                          </td>
+                          <td
+                            className={`py-1.5 px-2.5 text-right font-mono font-bold tabular-nums ${
+                              isNeg ? 'text-rose-600 dark:text-rose-400' : 'text-slate-900 dark:text-white'
+                            }`}
+                          >
+                            {isMulti
+                              ? `${grp.quantityL < 0 ? '-' : ''}${formatLiters(Math.abs(grp.quantityL))}`
+                              : row.isCreditNote || row.taxableAmount < 0
+                              ? `-${formatLiters(Math.abs(row.quantityL))}`
+                              : formatLiters(row.quantityL)}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right font-mono text-slate-700 dark:text-slate-300 tabular-nums">
+                            {isMulti ? (grp.avgRate ? grp.avgRate.toFixed(4) : '-') : row.rate.toFixed(4)}
+                          </td>
+                          <td
+                            className={`py-1.5 px-2.5 text-right font-mono font-bold tabular-nums ${
+                              isNeg ? 'text-rose-600 dark:text-rose-400' : 'text-slate-900 dark:text-white'
+                            }`}
+                          >
+                            {formatRs(grp.taxableAmount)}
+                          </td>
+                          <td
+                            className={`py-1.5 px-2.5 text-right font-mono tabular-nums ${
+                              isNeg ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-700 dark:text-emerald-400'
+                            }`}
+                          >
+                            {formatRs(grp.vatAmount)}
+                          </td>
+                          <td
+                            className={`py-1.5 px-2.5 text-right font-mono font-bold tabular-nums ${
+                              isNeg ? 'text-rose-600 dark:text-rose-400' : 'text-indigo-700 dark:text-indigo-300'
+                            }`}
+                          >
+                            {formatRs(grp.taxableAmount + grp.vatAmount)}
+                          </td>
+                        </tr>
+                        {isMulti &&
+                          isExpanded &&
+                          grp.rows.map((subRow, subIdx) => (
+                            <tr
+                              key={`${subRow.id}-sub-${subIdx}`}
+                              className="bg-slate-50/70 dark:bg-slate-900/50 text-[11px]"
+                            >
+                              <td className="py-1 px-2.5 text-center text-slate-400">↳</td>
+                              <td className="py-1 px-2.5">
+                                {(() => {
+                                  const { bs, ad } = formatRegisterDualDates(subRow.nepaliDate, subRow.date);
+                                  return (
+                                    <div className="leading-tight font-mono whitespace-nowrap text-slate-600 dark:text-slate-300">
+                                      <div>{bs || ad || '-'}</div>
+                                      {bs && ad && <div className="text-[10px] text-slate-400">{ad}</div>}
+                                    </div>
+                                  );
+                                })()}
+                              </td>
+                              <td className="py-1 px-2.5 font-mono text-slate-500 italic">{subRow.billNo}</td>
+                              <td className="py-1 px-2.5 text-slate-600 dark:text-slate-400">{subRow.customer}</td>
+                              <td className="py-1 px-2.5 font-mono text-slate-500">{subRow.customerPan || '-'}</td>
+                              <td className="py-1 px-2.5">
+                                <div className="flex flex-col items-start gap-0.5">
+                                  <span
+                                    className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                                      subRow.product === 'Petrol' || subRow.product === 'MS'
+                                        ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800'
+                                        : subRow.product === 'Diesel' || subRow.product === 'HSD'
+                                        ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
+                                        : 'bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800'
+                                    }`}
+                                  >
+                                    {subRow.product}
+                                  </span>
+                                  {(() => {
+                                    const detail = getSalesProductDetail(subRow);
+                                    return detail ? (
+                                      <span className="text-[10px] text-slate-500 dark:text-slate-400 leading-tight max-w-[220px]">
+                                        {detail}
+                                      </span>
+                                    ) : null;
+                                  })()}
+                                </div>
+                              </td>
+                              <td
+                                className={`py-1 px-2.5 text-right font-mono tabular-nums ${
+                                  subRow.isCreditNote || subRow.taxableAmount < 0 ? 'text-rose-600' : 'text-slate-700 dark:text-slate-300'
+                                }`}
+                              >
+                                {subRow.isCreditNote || subRow.taxableAmount < 0
+                                  ? `-${formatLiters(Math.abs(subRow.quantityL))}`
+                                  : formatLiters(subRow.quantityL)}
+                              </td>
+                              <td className="py-1 px-2.5 text-right font-mono text-slate-500 tabular-nums">
+                                {subRow.rate.toFixed(4)}
+                              </td>
+                              <td
+                                className={`py-1 px-2.5 text-right font-mono tabular-nums ${
+                                  subRow.isCreditNote || subRow.taxableAmount < 0 ? 'text-rose-600' : 'text-slate-700 dark:text-slate-300'
+                                }`}
+                              >
+                                {formatRs(subRow.taxableAmount)}
+                              </td>
+                              <td
+                                className={`py-1 px-2.5 text-right font-mono tabular-nums ${
+                                  subRow.isCreditNote || subRow.taxableAmount < 0 ? 'text-rose-600' : 'text-emerald-600 dark:text-emerald-400'
+                                }`}
+                              >
+                                {formatRs(subRow.vatAmount)}
+                              </td>
+                              <td
+                                className={`py-1 px-2.5 text-right font-mono font-semibold tabular-nums ${
+                                  subRow.isCreditNote || subRow.taxableAmount < 0 ? 'text-rose-600' : 'text-indigo-700 dark:text-indigo-300'
+                                }`}
+                              >
+                                {formatRs(subRow.taxableAmount + subRow.vatAmount)}
+                              </td>
+                            </tr>
+                          ))}
+                      </React.Fragment>
+                    );
+                  })
+                ) : (
+                  filteredRecords.map((row, idx) => (
+                    <tr
+                      key={`${row.id}-${idx}`}
+                      className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition group"
+                    >
+                      <td className="py-1.5 px-2.5 text-center text-slate-500 font-medium">
+                        {row.sn || idx + 1}
+                      </td>
+                      <td className="py-1.5 px-2.5">
+                        {(() => {
+                          const { bs, ad } = formatRegisterDualDates(row.nepaliDate, row.date);
+                          return (
+                            <div className="leading-tight font-mono whitespace-nowrap">
+                              <div className="font-semibold text-slate-900 dark:text-white">{bs || ad || '-'}</div>
+                              {bs && ad && (
+                                <div className="text-[10px] text-slate-500 dark:text-slate-400">{ad}</div>
+                              )}
+                            </div>
+                          );
+                        })()}
+                      </td>
+                      <td className="py-1.5 px-2.5 font-medium italic text-slate-700 dark:text-slate-300">
+                        {row.billNo}
+                      </td>
+                      <td className="py-1.5 px-2.5 font-semibold text-slate-900 dark:text-white">
+                        {row.customer}
+                      </td>
+                      <td className="py-1.5 px-2.5 font-mono text-slate-600 dark:text-slate-400">
+                        {row.customerPan || '-'}
+                      </td>
+                      <td className="py-1.5 px-2.5">
+                        <div className="flex flex-col items-start gap-0.5">
+                          <span
+                            className={`inline-block px-2 py-0.5 rounded-md text-[11px] font-bold ${
+                              row.product === 'Petrol' || row.product === 'MS'
+                                ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800'
+                                : row.product === 'Diesel' || row.product === 'HSD'
+                                ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
+                                : 'bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800'
+                            }`}
+                          >
+                            {row.product}
+                          </span>
+                          {(() => {
+                            const detail = getSalesProductDetail(row);
+                            return detail ? (
+                              <span className="text-[11px] text-slate-500 dark:text-slate-400 leading-tight max-w-[220px]">
+                                {detail}
+                              </span>
+                            ) : null;
+                          })()}
+                        </div>
+                      </td>
+                      <td
+                        className={`py-1.5 px-2.5 text-right font-mono font-bold tabular-nums ${
+                          row.isCreditNote || row.taxableAmount < 0
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-slate-900 dark:text-white'
+                        }`}
+                      >
+                        {row.isCreditNote || row.taxableAmount < 0
+                          ? `-${formatLiters(Math.abs(row.quantityL))}`
+                          : formatLiters(row.quantityL)}
+                      </td>
+                      <td className="py-1.5 px-2.5 text-right font-mono text-slate-700 dark:text-slate-300 tabular-nums">
+                        {row.rate.toFixed(4)}
+                      </td>
+                      <td
+                        className={`py-1.5 px-2.5 text-right font-mono font-bold tabular-nums ${
+                          row.isCreditNote || row.taxableAmount < 0
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-slate-900 dark:text-white'
+                        }`}
+                      >
+                        {formatRs(row.taxableAmount)}
+                      </td>
+                      <td
+                        className={`py-1.5 px-2.5 text-right font-mono tabular-nums ${
+                          row.isCreditNote || row.taxableAmount < 0
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-emerald-700 dark:text-emerald-400'
+                        }`}
+                      >
+                        {formatRs(row.vatAmount)}
+                      </td>
+                      <td
+                        className={`py-1.5 px-2.5 text-right font-mono font-bold tabular-nums ${
+                          row.isCreditNote || row.taxableAmount < 0
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-indigo-700 dark:text-indigo-300'
+                        }`}
+                      >
+                        {formatRs(row.taxableAmount + row.vatAmount)}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          ) : (
+            <table className="w-full text-left text-xs border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 text-[10px] font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wider">
+                  <th className="py-1.5 px-2.5 w-14 text-center">S.NO.</th>
+                  <th className="py-1.5 px-2.5">
+                    {viewMode === 'month' ? 'NEPALI MONTH' : 'BUYER NAME (PARTICULARS)'}
+                  </th>
+                  <th className="py-1.5 px-2.5">
+                    {viewMode === 'month' ? (isGrouped ? 'BUYERS' : 'PRODUCT') : 'BUYER PAN/VAT'}
+                  </th>
+                  <th className="py-1.5 px-2.5 text-center">INVOICES</th>
+                  {viewMode === 'customer' && <th className="py-1.5 px-2.5">LAST DATE (BS/AD)</th>}
+                  <th className="py-1.5 px-2.5">PRODUCT BREAKDOWN</th>
+                  <th className="py-1.5 px-2.5 text-right">QUANTITY (LTR)</th>
+                  <th className="py-1.5 px-2.5 text-right">AVG RATE (RS.)</th>
+                  <th className="py-1.5 px-2.5 text-right">TAXABLE AMT (RS.)</th>
+                  <th className="py-1.5 px-2.5 text-right">VAT (13%) (RS.)</th>
+                  <th className="py-1.5 px-2.5 text-right">NET AMT (RS.)</th>
+                </tr>
+              </thead>
+              <tbody
+                key={`${activeSubTab}-${viewMode}-${isGrouped ? 'grp' : 'split'}`}
+                className="divide-y divide-slate-100 dark:divide-slate-800/80"
+              >
+                {(viewMode === 'month' ? groupedMonthRows : groupedCustomerRows).length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={viewMode === 'customer' ? 11 : 10}
+                      className="py-10 text-center text-slate-400 dark:text-slate-500"
+                    >
+                      No sales records to group for the current selection.
+                    </td>
+                  </tr>
+                ) : (
+                  (viewMode === 'month' ? groupedMonthRows : groupedCustomerRows).map((grp, idx) => {
+                    const isExpanded = Boolean(expandedGroups[grp.key]);
+                    const colCount = viewMode === 'customer' ? 11 : 10;
+                    return (
+                      <React.Fragment key={grp.key}>
+                        <tr
+                          onClick={() => toggleGroup(grp.key)}
+                          className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition cursor-pointer"
+                        >
+                          <td className="py-1.5 px-2.5 text-center text-slate-500 font-medium">
+                            <div className="inline-flex items-center gap-1">
+                              {isExpanded ? (
+                                <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+                              ) : (
+                                <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
+                              )}
+                              <span>{idx + 1}</span>
+                            </div>
+                          </td>
+                          <td className="py-1.5 px-2.5 font-bold text-slate-900 dark:text-white">
+                            {grp.label}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-slate-600 dark:text-slate-400 font-mono">
+                            {viewMode === 'month' ? grp.secondaryLabel : grp.pan || '-'}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-center">
+                            <span className="inline-block px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[11px] font-bold">
+                              {grp.invoiceCount}
+                            </span>
+                          </td>
+                          {viewMode === 'customer' && (
+                            <td className="py-1.5 px-2.5">
+                              {(() => {
+                                const { bs, ad } = formatRegisterDualDates(grp.lastDate, grp.lastAdDate);
+                                return (
+                                  <div className="leading-tight font-mono whitespace-nowrap">
+                                    <div className="font-medium text-slate-800 dark:text-slate-200">{bs || ad || '-'}</div>
+                                    {bs && ad && <div className="text-[10px] text-slate-500 dark:text-slate-400">{ad}</div>}
+                                  </div>
+                                );
+                              })()}
+                            </td>
+                          )}
+                          <td className="py-1.5 px-2.5">
+                            <div className="flex flex-wrap items-center gap-1">
+                              {grp.productBreakdown.map((pb) => (
+                                <span
+                                  key={pb.product}
+                                  className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                                    pb.product === 'Petrol' || pb.product === 'MS'
+                                      ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800'
+                                      : pb.product === 'Diesel' || pb.product === 'HSD'
+                                      ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
+                                      : 'bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800'
+                                  }`}
+                                >
+                                  {pb.product}: {formatLiters(pb.qty)} L
+                                </span>
+                              ))}
+                            </div>
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                            {formatLiters(grp.quantityL)}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right font-mono text-slate-600 dark:text-slate-400 tabular-nums">
+                            {grp.avgRate ? grp.avgRate.toFixed(4) : '-'}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                            {formatRs(grp.taxableAmount)}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
+                            {formatRs(grp.vatAmount)}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right font-mono font-bold text-indigo-700 dark:text-indigo-300 tabular-nums">
+                            {formatRs(grp.totalAmount)}
+                          </td>
+                        </tr>
+                        {isExpanded && (
+                          <tr>
+                            <td colSpan={colCount} className="bg-slate-50/80 dark:bg-slate-950/40 p-2.5">
+                              <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden bg-white dark:bg-slate-900">
+                                <table className="w-full text-left text-[11px] border-collapse">
+                                  <thead>
+                                    <tr className="bg-slate-100/80 dark:bg-slate-800/80 text-[10px] font-bold text-slate-500 uppercase tracking-wider border-b border-slate-200 dark:border-slate-700">
+                                      <th className="py-1.5 px-2.5">Date (BS/AD)</th>
+                                      <th className="py-1.5 px-2.5">Bill / Invoice No</th>
+                                      <th className="py-1.5 px-2.5">Buyer</th>
+                                      <th className="py-1.5 px-2.5">Product</th>
+                                      <th className="py-1.5 px-2.5 text-right">Qty (Ltr)</th>
+                                      <th className="py-1.5 px-2.5 text-right">Rate</th>
+                                      <th className="py-1.5 px-2.5 text-right">Taxable</th>
+                                      <th className="py-1.5 px-2.5 text-right">VAT</th>
+                                      <th className="py-1.5 px-2.5 text-right">Net Amt</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                                    {grp.rows.map((sub, subIdx) => (
+                                      <tr key={`${sub.id}-exp-${subIdx}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
+                                        <td className="py-1 px-2.5">
+                                          {(() => {
+                                            const { bs, ad } = formatRegisterDualDates(sub.nepaliDate, sub.date);
+                                            return (
+                                              <div className="leading-tight font-mono whitespace-nowrap">
+                                                <div className="font-medium text-slate-800 dark:text-slate-200">{bs || ad || '-'}</div>
+                                                {bs && ad && <div className="text-[10px] text-slate-400">{ad}</div>}
+                                              </div>
+                                            );
+                                          })()}
+                                        </td>
+                                        <td className="py-1 px-2.5 font-mono italic text-slate-700 dark:text-slate-300">{sub.billNo}</td>
+                                        <td className="py-1 px-2.5 text-slate-700 dark:text-slate-300">{sub.customer}</td>
+                                        <td className="py-1 px-2.5">
+                                          <span className="font-semibold text-slate-800 dark:text-slate-200">{sub.product}</span>
+                                          {getSalesProductDetail(sub) && (
+                                            <span className="ml-1.5 text-[10px] text-slate-500">
+                                              ({getSalesProductDetail(sub)})
+                                            </span>
+                                          )}
+                                        </td>
+                                        <td className={`py-1 px-2.5 text-right font-mono tabular-nums ${sub.isCreditNote || sub.taxableAmount < 0 ? 'text-rose-600' : ''}`}>
+                                          {sub.isCreditNote || sub.taxableAmount < 0
+                                            ? `-${formatLiters(Math.abs(sub.quantityL))}`
+                                            : formatLiters(sub.quantityL)}
+                                        </td>
+                                        <td className="py-1 px-2.5 text-right font-mono text-slate-500 tabular-nums">{sub.rate.toFixed(4)}</td>
+                                        <td className={`py-1 px-2.5 text-right font-mono font-semibold tabular-nums ${sub.isCreditNote || sub.taxableAmount < 0 ? 'text-rose-600' : ''}`}>
+                                          {formatRs(sub.taxableAmount)}
+                                        </td>
+                                        <td className={`py-1 px-2.5 text-right font-mono tabular-nums ${sub.isCreditNote || sub.taxableAmount < 0 ? 'text-rose-600' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                                          {formatRs(sub.vatAmount)}
+                                        </td>
+                                        <td className={`py-1 px-2.5 text-right font-mono font-semibold tabular-nums ${sub.isCreditNote || sub.taxableAmount < 0 ? 'text-rose-600' : 'text-indigo-700 dark:text-indigo-300'}`}>
+                                          {formatRs(sub.taxableAmount + sub.vatAmount)}
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          )}
         </div>
       </div>
 

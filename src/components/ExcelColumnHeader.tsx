@@ -17,11 +17,13 @@ export interface ExcelColumnHeaderProps {
   align?: 'left' | 'right' | 'center';
   currentSortKey: string | null;
   currentSortDir: 'asc' | 'desc' | null;
-  onSort: (key: string) => void;
+  onSort: (key: string, explicitDir?: 'asc' | 'desc') => void;
   uniqueValues?: { value: string; label: string; count?: number }[];
   selectedFilterValues?: Set<string> | null;
   onFilterChange?: (values: Set<string> | null) => void;
   isNumeric?: boolean;
+  sortAscLabel?: string;
+  sortDescLabel?: string;
   className?: string;
 }
 
@@ -36,6 +38,8 @@ export const ExcelColumnHeader: React.FC<ExcelColumnHeaderProps> = ({
   selectedFilterValues = null,
   onFilterChange,
   isNumeric = false,
+  sortAscLabel,
+  sortDescLabel,
   className = '',
 }) => {
   const [isOpen, setIsOpen] = useState(false);
@@ -195,7 +199,7 @@ export const ExcelColumnHeader: React.FC<ExcelColumnHeaderProps> = ({
             <button
               type="button"
               onClick={() => {
-                if (!isSorted || currentSortDir !== 'asc') onSort(columnKey);
+                onSort(columnKey, 'asc');
                 setIsOpen(false);
               }}
               className={`w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-left transition ${
@@ -205,12 +209,12 @@ export const ExcelColumnHeader: React.FC<ExcelColumnHeaderProps> = ({
               }`}
             >
               <ArrowUp className="w-3.5 h-3.5 text-indigo-500" />
-              <span>{isNumeric ? 'Sort Smallest to Largest' : 'Sort A to Z (Ascending)'}</span>
+              <span>{sortAscLabel || (isNumeric ? 'Sort Smallest to Largest' : 'Sort A to Z (Ascending)')}</span>
             </button>
             <button
               type="button"
               onClick={() => {
-                if (!isSorted || currentSortDir !== 'desc') onSort(columnKey);
+                onSort(columnKey, 'desc');
                 setIsOpen(false);
               }}
               className={`w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-left transition ${
@@ -220,7 +224,7 @@ export const ExcelColumnHeader: React.FC<ExcelColumnHeaderProps> = ({
               }`}
             >
               <ArrowDown className="w-3.5 h-3.5 text-indigo-500" />
-              <span>{isNumeric ? 'Sort Largest to Smallest' : 'Sort Z to A (Descending)'}</span>
+              <span>{sortDescLabel || (isNumeric ? 'Sort Largest to Smallest' : 'Sort Z to A (Descending)')}</span>
             </button>
           </div>
 

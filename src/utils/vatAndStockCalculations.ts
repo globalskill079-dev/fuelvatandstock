@@ -77,10 +77,10 @@ export function calculateStationVatSummary(
   let returnsVat = 0;
 
   sales.forEach((s) => {
-    if (s.isCreditNote) {
-      salesReturns += s.grossSales;
-      taxableReturns += s.taxableAmount;
-      returnsVat += s.vatAmount;
+    if (s.isCreditNote || s.taxableAmount < 0) {
+      salesReturns += Math.abs(s.grossSales);
+      taxableReturns += Math.abs(s.taxableAmount);
+      returnsVat += Math.abs(s.vatAmount);
     } else {
       grossSales += s.grossSales;
       taxableSales += s.taxableAmount;

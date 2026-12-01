@@ -1,6 +1,13 @@
 import React, { useState } from 'react';
 import { Company, PurchaseRecord } from '../types';
-import { parseNocPurchasesExcelFile, downloadSampleNocTemplate, simulateNocPortalSync } from '../utils/storageAndExport';
+import {
+  parseNocPurchasesExcelFile,
+  downloadSampleNocTemplate,
+  fetchLiveNocPortalSync,
+  getNepalTodayAdIso,
+  mergeUniquePurchaseRecords,
+} from '../utils/storageAndExport';
+import { mapAdDateToBs } from '../utils/nepalCalendar';
 import { formatRs, formatLiters } from '../utils/vatAndStockCalculations';
 import { 
   X, 
@@ -23,7 +30,8 @@ interface ImportPurchasesModalProps {
   onClose: () => void;
   activeCompany: Company;
   fiscalYear: string;
-  onImportSuccess: (records: PurchaseRecord[]) => void;
+  existingRecords?: PurchaseRecord[];
+  onImportSuccess: (records: PurchaseRecord[], options?: { replaceSynced?: boolean }) => void;
 }
 
 export const ImportPurchasesModal: React.FC<ImportPurchasesModalProps> = ({
@@ -31,6 +39,7 @@ export const ImportPurchasesModal: React.FC<ImportPurchasesModalProps> = ({
   onClose,
   activeCompany,
   fiscalYear,
+  existingRecords = [],
   onImportSuccess,
 }) => {
   const [activeTab, setActiveTab] = useState<'noc_sync' | 'excel_upload'>('noc_sync');
@@ -42,15 +51,18 @@ export const ImportPurchasesModal: React.FC<ImportPurchasesModalProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   // NOC Portal Sync States
-  const [depot, setDepot] = useState(activeCompany.depot || 'Thankot Depot (Kathmandu)');
+  const [depot, setDepot] = useState(activeCompany.depot || 'Bagmati Provincial Office (Thankot)');
   const [portalUsername, setPortalUsername] = useState(activeCompany.portalUsername || activeCompany.code || 'CDEA3001373');
-  const [portalPassword, setPortalPassword] = useState(activeCompany.portalPassword || 'NOC@2083#pass');
+  const [portalPassword, setPortalPassword] = useState(activeCompany.portalPassword || '');
   const [showPassword, setShowPassword] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncStep, setSyncStep] = useState('');
   const [syncedRecords, setSyncedRecords] = useState<PurchaseRecord[] | null>(null);
 
   if (!isOpen) return null;
+
+  const todayAd = getNepalTodayAdIso();
+  const todayBs = mapAdDateToBs(todayAd).bsDate;
 
   // Excel upload handler
   const handleFileChange = async (selectedFile: File) => {
@@ -84,35 +96,40 @@ export const ImportPurchasesModal: React.FC<ImportPurchasesModalProps> = ({
   // NOC Sync handler
   const handleStartNocSync = async () => {
     setIsSyncing(true);
-    setSyncStep('Authenticating with eservice.nepaloil.org.np using dealer code ' + portalUsername + '...');
+    setError(null);
+    setSyncStep(`Authenticating with eservice.nepaloil.org.np using dealer code ${portalUsername}...`);
+
+    const timer = setTimeout(() => {
+      setSyncStep(`Querying NOC /Home/SalesInvoiceReport from 2026-07-17 to ${todayAd}...`);
+    }, 600);
 
     try {
-      setTimeout(() => {
-        setSyncStep('Querying NOC Central Depot records for FY range 2083-04-01 to 2084-03-32...');
-      }, 700);
-
-      const records = await simulateNocPortalSync(activeCompany, fiscalYear, depot, {
+      const result = await fetchLiveNocPortalSync(activeCompany, fiscalYear, depot, {
         scope: 'full_fy',
         portalUsername,
         portalPassword,
-        rangeStartBs: '2083.04.01',
-        rangeEndBs: '2084.03.32',
+        startAd: '2026-07-17',
+        endAd: todayAd,
       });
 
-      setSyncStep('Extracted ' + records.length + ' official fuel purchase chalans with 13% statutory VAT!');
-      setSyncedRecords(records);
+      setSyncStep(`Extracted ${result.records.length} live NOC records up to ${result.latestDateBs}!`);
+      setSyncedRecords(result.records);
     } catch (err: any) {
-      console.error('NOC sync error:', err);
-      setError('Failed to connect to NOC Dealer Portal. Please verify credentials.');
+      setError(err?.message || 'Failed to connect to NOC Dealer Portal. Please verify credentials.');
+      setSyncStep('');
     } finally {
+      clearTimeout(timer);
       setIsSyncing(false);
     }
   };
 
+  const syncMergePreview = syncedRecords ? mergeUniquePurchaseRecords(existingRecords, syncedRecords) : null;
+  const excelMergePreview = parsedRecords ? mergeUniquePurchaseRecords(existingRecords, parsedRecords) : null;
+
   const handleConfirm = () => {
     const recordsToImport = activeTab === 'noc_sync' ? syncedRecords : parsedRecords;
     if (recordsToImport && recordsToImport.length > 0) {
-      onImportSuccess(recordsToImport);
+      onImportSuccess(recordsToImport, activeTab === 'noc_sync' ? { replaceSynced: true } : undefined);
       onClose();
     }
   };
@@ -157,7 +174,7 @@ export const ImportPurchasesModal: React.FC<ImportPurchasesModalProps> = ({
             <RefreshCw className="w-3.5 h-3.5 text-amber-400" />
             <span>NOC Portal Live Sync</span>
             <span className="text-[10px] bg-amber-400/20 text-amber-300 px-1.5 py-0.2 rounded font-mono font-bold">
-              2083.04.01 → 2084.03.32
+              2083.04.01 → {todayBs}
             </span>
           </button>
 
@@ -194,10 +211,10 @@ export const ImportPurchasesModal: React.FC<ImportPurchasesModalProps> = ({
                   </span>
                   <div className="text-sm font-black text-slate-900 dark:text-white font-mono mt-0.5 flex items-center gap-2">
                     <Calendar className="w-4 h-4 text-amber-600" />
-                    <span>Selected FY Range: 2083.04.01 to 2084.03.32</span>
+                    <span>Sync Range: 2083.04.01 to {todayBs} (Up to Today)</span>
                   </div>
                   <p className="text-[11px] text-slate-500 mt-0.5">
-                    Covers all 12 official months (Shrawan 2083 - Ashad 2084). Gregorian: 2026-07-17 to 2027-07-16.
+                    Fetches from Shrawan 2083 up to today ({todayAd}).
                   </p>
                 </div>
                 <a
@@ -259,6 +276,7 @@ export const ImportPurchasesModal: React.FC<ImportPurchasesModalProps> = ({
                         onChange={(e) => setDepot(e.target.value)}
                         className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2 text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500"
                       >
+                        <option value="Bagmati Provincial Office (Thankot)">Bagmati Provincial Office (Thankot)</option>
                         <option value="Thankot Depot (Kathmandu)">Thankot Depot (Kathmandu)</option>
                         <option value="Amlekhgunj Depot">Amlekhgunj Depot</option>
                         <option value="Biratnagar Depot">Biratnagar Depot</option>
@@ -297,7 +315,7 @@ export const ImportPurchasesModal: React.FC<ImportPurchasesModalProps> = ({
                   <div className="flex items-center justify-between p-3 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-xl text-xs text-emerald-900 dark:text-emerald-200 font-bold">
                     <span className="flex items-center gap-2">
                       <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                      Extracted {syncedRecords.length} verified chalans from 2083-04-01 to 2084-03-32!
+                      Extracted {syncedRecords.length} live NOC records up to {syncedRecords[syncedRecords.length - 1]?.nepaliDate || todayBs}!
                     </span>
                     <button
                       type="button"
@@ -339,14 +357,16 @@ export const ImportPurchasesModal: React.FC<ImportPurchasesModalProps> = ({
 
                   <div className="flex items-center justify-between pt-2">
                     <span className="text-xs text-slate-500">
-                      Total Volume: <strong>{formatLiters(syncedRecords.reduce((s, r) => s + r.quantityL, 0))} L</strong>
+                      {syncMergePreview
+                        ? `${syncMergePreview.added.length} new · ${syncMergePreview.skipped.length} duplicate(s) skipped · Total: ${formatLiters(syncedRecords.reduce((s, r) => s + r.quantityL, 0))} L`
+                        : `Total Volume: ${formatLiters(syncedRecords.reduce((s, r) => s + r.quantityL, 0))} L`}
                     </span>
                     <button
                       type="button"
                       onClick={handleConfirm}
-                      className="bg-emerald-600 hover:bg-emerald-700 text-white px-5 py-2 rounded-xl text-xs font-bold transition shadow-xs"
+                      className="bg-emerald-600 hover:bg-emerald-700 text-white px-5 py-2 rounded-xl text-xs font-bold transition shadow-xs cursor-pointer"
                     >
-                      Record Extracted Chalans to Purchase Register
+                      {`Reconcile ${syncedRecords.length} Verified NOC Records`}
                     </button>
                   </div>
                 </div>
@@ -422,13 +442,16 @@ export const ImportPurchasesModal: React.FC<ImportPurchasesModalProps> = ({
                   <div className="flex items-center justify-between pt-2">
                     <span className="text-xs text-slate-500">
                       File: <strong>{file?.name}</strong>
+                      {excelMergePreview ? ` · ${excelMergePreview.added.length} new, ${excelMergePreview.skipped.length} duplicate(s) skipped` : ''}
                     </span>
                     <button
                       type="button"
                       onClick={handleConfirm}
                       className="bg-emerald-600 hover:bg-emerald-700 text-white px-5 py-2 rounded-xl text-xs font-bold transition shadow-xs"
                     >
-                      Commit to Purchase Register
+                      {excelMergePreview && excelMergePreview.added.length > 0
+                        ? `Commit ${excelMergePreview.added.length} New Record(s)`
+                        : 'Verify & Close (All Already Recorded)'}
                     </button>
                   </div>
                 </div>

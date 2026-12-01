@@ -120,6 +120,7 @@ export interface SalesRecord {
   customer: string;
   customerPan?: string;
   product: FuelType;
+  productDetail?: string;
   quantityL: number;
   rate: number;
   grossSales: number;
@@ -146,6 +147,7 @@ export interface PurchaseRecord {
   nepaliDate: string;
   depot: string;
   product: FuelType;
+  productDetail?: string;
   category?: 'fuel' | 'excel_upload' | 'other';
   quantityKl?: number;
   quantityL: number;

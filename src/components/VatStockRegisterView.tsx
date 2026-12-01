@@ -2,8 +2,6 @@ import React, { useState } from 'react';
 import { Company, SalesRecord, PurchaseRecord, MonthlyStockRow } from '../types';
 import { formatLiters, calculateDynamicMonthlyStock } from '../utils/vatAndStockCalculations';
 import { 
-  ArrowLeftRight, 
-  Fuel, 
   Download, 
   Lock, 
   Edit3, 
@@ -45,17 +43,30 @@ export const VatStockRegisterView: React.FC<VatStockRegisterViewProps> = ({
   const [editPetrolOpening, setEditPetrolOpening] = useState<number>(company.msOpeningStockL || 0);
   const [editDieselOpening, setEditDieselOpening] = useState<number>(company.hsdOpeningStockL || 0);
 
-  // Compute total returns and closing stock dynamically
-  const petrolReturn = visibleStockRows.reduce((sum, r) => sum + r.petrol.returns, 0);
-  const dieselReturn = visibleStockRows.reduce((sum, r) => sum + r.diesel.returns, 0);
-
-  const petrolFinalStock = visibleStockRows.length > 0
-    ? visibleStockRows[visibleStockRows.length - 1].petrol.stock
-    : (company.msOpeningStockL || 0);
-
-  const dieselFinalStock = visibleStockRows.length > 0
-    ? visibleStockRows[visibleStockRows.length - 1].diesel.stock
-    : (company.hsdOpeningStockL || 0);
+  const columnTotals = visibleStockRows.reduce(
+    (acc, r) => ({
+      petrol: {
+        opening: acc.petrol.opening + (r.petrol.opening || 0),
+        purchase: acc.petrol.purchase + (r.petrol.purchase || 0),
+        sales: acc.petrol.sales + (r.petrol.sales || 0),
+        returns: acc.petrol.returns + (r.petrol.returns || 0),
+        shortage: acc.petrol.shortage + (r.petrol.shortage || 0),
+        stock: acc.petrol.stock + (r.petrol.stock || 0),
+      },
+      diesel: {
+        opening: acc.diesel.opening + (r.diesel.opening || 0),
+        purchase: acc.diesel.purchase + (r.diesel.purchase || 0),
+        sales: acc.diesel.sales + (r.diesel.sales || 0),
+        returns: acc.diesel.returns + (r.diesel.returns || 0),
+        shortage: acc.diesel.shortage + (r.diesel.shortage || 0),
+        stock: acc.diesel.stock + (r.diesel.stock || 0),
+      },
+    }),
+    {
+      petrol: { opening: 0, purchase: 0, sales: 0, returns: 0, shortage: 0, stock: 0 },
+      diesel: { opening: 0, purchase: 0, sales: 0, returns: 0, shortage: 0, stock: 0 },
+    }
+  );
 
   const handleExportExcel = () => {
     const rowsToExport = visibleStockRows.length > 0 ? visibleStockRows : stockRows;
@@ -74,6 +85,24 @@ export const VatStockRegisterView: React.FC<VatStockRegisterViewProps> = ({
       'Diesel Shortage (0.605%)': r.diesel.shortage,
       'Diesel Closing Stock': r.diesel.stock,
     }));
+
+    if (visibleStockRows.length > 0) {
+      formattedData.push({
+        Month: 'Total',
+        'Petrol Opening': Number(columnTotals.petrol.opening.toFixed(2)),
+        'Petrol Purchase': Number(columnTotals.petrol.purchase.toFixed(2)),
+        'Petrol Sales': Number(columnTotals.petrol.sales.toFixed(2)),
+        'Petrol Return': Number(columnTotals.petrol.returns.toFixed(2)),
+        'Petrol Shortage (0.88%)': Number(columnTotals.petrol.shortage.toFixed(2)),
+        'Petrol Closing Stock': Number(columnTotals.petrol.stock.toFixed(2)),
+        'Diesel Opening': Number(columnTotals.diesel.opening.toFixed(2)),
+        'Diesel Purchase': Number(columnTotals.diesel.purchase.toFixed(2)),
+        'Diesel Sales': Number(columnTotals.diesel.sales.toFixed(2)),
+        'Diesel Return': Number(columnTotals.diesel.returns.toFixed(2)),
+        'Diesel Shortage (0.605%)': Number(columnTotals.diesel.shortage.toFixed(2)),
+        'Diesel Closing Stock': Number(columnTotals.diesel.stock.toFixed(2)),
+      });
+    }
 
     const ws = XLSX.utils.json_to_sheet(formattedData);
     const wb = XLSX.utils.book_new();
@@ -111,81 +140,6 @@ export const VatStockRegisterView: React.FC<VatStockRegisterViewProps> = ({
           <Download className="w-3.5 h-3.5" />
           <span>Export</span>
         </button>
-      </div>
-
-      {/* 4 Pastel KPI Summary Cards from Screenshot 4 */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-        {/* Card 1: PETROL SALES RETURN */}
-        <div className="bg-[#fff5f5] dark:bg-slate-900 border border-[#fed7d7] dark:border-rose-950/60 rounded-2xl p-4 shadow-xs">
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-[10px] font-bold text-rose-600 dark:text-rose-400 uppercase tracking-wider">
-              PETROL SALES RETURN
-            </span>
-            <div className="w-6 h-6 rounded-full bg-rose-100 dark:bg-rose-950/60 flex items-center justify-center text-rose-600">
-              <ArrowLeftRight className="w-3 h-3" />
-            </div>
-          </div>
-          <div className="text-xl font-black text-rose-600 dark:text-rose-400 font-mono tracking-tight">
-            {formatLiters(petrolReturn)} Ltr
-          </div>
-          <div className="text-xs text-slate-500 font-medium mt-1">
-            Returned to pump stock
-          </div>
-        </div>
-
-        {/* Card 2: DIESEL SALES RETURN */}
-        <div className="bg-[#fff5f5] dark:bg-slate-900 border border-[#fed7d7] dark:border-rose-950/60 rounded-2xl p-4 shadow-xs">
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-[10px] font-bold text-rose-600 dark:text-rose-400 uppercase tracking-wider">
-              DIESEL SALES RETURN
-            </span>
-            <div className="w-6 h-6 rounded-full bg-rose-100 dark:bg-rose-950/60 flex items-center justify-center text-rose-600">
-              <ArrowLeftRight className="w-3 h-3" />
-            </div>
-          </div>
-          <div className="text-xl font-black text-rose-600 dark:text-rose-400 font-mono tracking-tight">
-            {formatLiters(dieselReturn)} Ltr
-          </div>
-          <div className="text-xs text-slate-500 font-medium mt-1">
-            Returned to pump stock
-          </div>
-        </div>
-
-        {/* Card 3: PETROL FINAL STOCK */}
-        <div className="bg-[#f0fdf4] dark:bg-slate-900 border border-[#bbf7d0] dark:border-emerald-950/60 rounded-2xl p-4 shadow-xs">
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-[10px] font-bold text-emerald-800 dark:text-emerald-300 uppercase tracking-wider">
-              PETROL FINAL STOCK
-            </span>
-            <div className="w-6 h-6 rounded-full bg-emerald-100 dark:bg-emerald-950/60 flex items-center justify-center text-emerald-700">
-              <Fuel className="w-3 h-3" />
-            </div>
-          </div>
-          <div className="text-xl font-black text-emerald-700 dark:text-emerald-400 font-mono tracking-tight">
-            {formatLiters(petrolFinalStock)} Ltr
-          </div>
-          <div className="text-xs text-slate-500 font-medium mt-1">
-            Book closing balance
-          </div>
-        </div>
-
-        {/* Card 4: DIESEL FINAL STOCK */}
-        <div className="bg-[#fefce8] dark:bg-slate-900 border border-[#fef08a] dark:border-amber-950/60 rounded-2xl p-4 shadow-xs">
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-[10px] font-bold text-amber-800 dark:text-amber-300 uppercase tracking-wider">
-              DIESEL FINAL STOCK
-            </span>
-            <div className="w-6 h-6 rounded-full bg-amber-100 dark:bg-amber-950/60 flex items-center justify-center text-amber-700">
-              <Fuel className="w-3 h-3" />
-            </div>
-          </div>
-          <div className="text-xl font-black text-amber-700 dark:text-amber-400 font-mono tracking-tight">
-            {formatLiters(dieselFinalStock)} Ltr
-          </div>
-          <div className="text-xs text-slate-500 font-medium mt-1">
-            Book closing balance
-          </div>
-        </div>
       </div>
 
       {/* Opening Stock Inline Editor */}
@@ -371,6 +325,55 @@ export const VatStockRegisterView: React.FC<VatStockRegisterViewProps> = ({
               ))
               )}
             </tbody>
+            {visibleStockRows.length > 0 && (
+              <tfoot>
+                <tr className="border-t-2 border-slate-300 dark:border-slate-700 bg-slate-50/90 dark:bg-slate-800/80 font-bold text-slate-900 dark:text-white">
+                  <td className="py-3 px-3 uppercase tracking-wider text-[11px] font-black border-r border-slate-200 dark:border-slate-700">
+                    Total
+                  </td>
+
+                  {/* Petrol Totals */}
+                  <td className="py-3 px-2.5 text-right font-mono tabular-nums">
+                    {formatLiters(columnTotals.petrol.opening)}
+                  </td>
+                  <td className="py-3 px-2.5 text-right font-mono tabular-nums">
+                    {formatLiters(columnTotals.petrol.purchase)}
+                  </td>
+                  <td className="py-3 px-2.5 text-right font-mono tabular-nums">
+                    {formatLiters(columnTotals.petrol.sales)}
+                  </td>
+                  <td className="py-3 px-2.5 text-right font-mono tabular-nums">
+                    {formatLiters(columnTotals.petrol.returns)}
+                  </td>
+                  <td className="py-3 px-2.5 text-right font-mono text-slate-600 dark:text-slate-300 tabular-nums">
+                    {formatLiters(columnTotals.petrol.shortage)}
+                  </td>
+                  <td className="py-3 px-2.5 text-right font-mono font-black bg-[#f0fdf4] dark:bg-emerald-950/35 border-r border-slate-200 dark:border-slate-700 tabular-nums">
+                    {formatLiters(columnTotals.petrol.stock)}
+                  </td>
+
+                  {/* Diesel Totals */}
+                  <td className="py-3 px-2.5 text-right font-mono tabular-nums">
+                    {formatLiters(columnTotals.diesel.opening)}
+                  </td>
+                  <td className="py-3 px-2.5 text-right font-mono tabular-nums">
+                    {formatLiters(columnTotals.diesel.purchase)}
+                  </td>
+                  <td className="py-3 px-2.5 text-right font-mono tabular-nums">
+                    {formatLiters(columnTotals.diesel.sales)}
+                  </td>
+                  <td className="py-3 px-2.5 text-right font-mono tabular-nums">
+                    {formatLiters(columnTotals.diesel.returns)}
+                  </td>
+                  <td className="py-3 px-2.5 text-right font-mono text-slate-600 dark:text-slate-300 tabular-nums">
+                    {formatLiters(columnTotals.diesel.shortage)}
+                  </td>
+                  <td className="py-3 px-2.5 text-right font-mono font-black bg-[#fffbeb] dark:bg-amber-950/35 tabular-nums">
+                    {formatLiters(columnTotals.diesel.stock)}
+                  </td>
+                </tr>
+              </tfoot>
+            )}
           </table>
         </div>
       </div>

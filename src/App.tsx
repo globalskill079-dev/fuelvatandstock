@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Company, SalesRecord, PurchaseRecord } from './types';
 import {
   loadStoredCompanies,
@@ -13,7 +13,22 @@ import {
   saveActiveFy,
   clearAllApplicationData,
   pullRemotePumpVatStockData,
+  base64ToUint8Array,
+  matchCompanyForSpasDownload,
+  parseSalesSpreadsheetBytes,
+  parseCopiedSalesTableText,
+  validateSalesRecordsFiscalYear,
+  sortSalesRecordsWithReturnChronology,
+  enrichSalesReturnOriginalRefs,
+  mergeUniquePurchaseRecords,
+  reconcileLiveNocPurchaseRecords,
+  fetchLiveNocPortalSync,
+  getNocLastSyncTimestamp,
+  setNocLastSyncTimestamp,
+  NOC_BACKGROUND_SYNC_INTERVAL_MS,
+  SalesParseDiagnostics,
 } from './utils/storageAndExport';
+import { doesRecordMatchFiscalYear, getRunningNepaliMonthAdBounds } from './utils/nepalCalendar';
 
 import { TopHeader, AppTheme } from './components/TopHeader';
 import { NavBar, ActiveNavTab } from './components/NavBar';
@@ -28,7 +43,7 @@ import { SettingsModal } from './components/SettingsModal';
 
 import { AddStationModal } from './components/AddStationModal';
 import { NocPortalSyncModal } from './components/NocPortalSyncModal';
-import { ImportSalesModal, SalesImportMode } from './components/ImportSalesModal';
+import { ImportSalesModal, SalesImportMode, PendingSpasReview } from './components/ImportSalesModal';
 import { ImportPurchasesModal } from './components/ImportPurchasesModal';
 import { ManualSalesModal } from './components/ManualSalesModal';
 import { ManualPurchaseModal } from './components/ManualPurchaseModal';
@@ -93,18 +108,22 @@ export default function App() {
 
   // Toast Notification
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
-    setTimeout(() => setToastMessage(null), 3500);
-  };
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToastMessage(null), 3500);
+  }, []);
 
   // Active Station
   const activeCompany = companies.find((c) => c.id === activeCompanyId) || companies[0] || fallbackCompany;
 
-  // Filtered station datasets
-  const currentSales = activeCompany.id ? salesRecords.filter((s) => s.stationId === activeCompany.id) : [];
-  const currentPurchases = activeCompany.id ? purchaseRecords.filter((p) => p.stationId === activeCompany.id) : [];
+  // Filtered station & fiscal-year datasets (strictly exclude mismatched FY records)
+  const fySales = salesRecords.filter((s) => doesRecordMatchFiscalYear(s, selectedFy));
+  const fyPurchases = purchaseRecords.filter((p) => doesRecordMatchFiscalYear(p, selectedFy));
+  const currentSales = activeCompany.id ? fySales.filter((s) => s.stationId === activeCompany.id) : [];
+  const currentPurchases = activeCompany.id ? fyPurchases.filter((p) => p.stationId === activeCompany.id) : [];
 
   // Modals state
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
@@ -112,8 +131,11 @@ export default function App() {
   const [editingStation, setEditingStation] = useState<Company | null>(null);
   const [isNocSyncOpen, setIsNocSyncOpen] = useState(false);
   const [isImportSalesOpen, setIsImportSalesOpen] = useState(false);
+  const [pendingSpasReview, setPendingSpasReview] = useState<PendingSpasReview | null>(null);
+  const [isSyncingSpas, setIsSyncingSpas] = useState(false);
   const [isImportPurchasesOpen, setIsImportPurchasesOpen] = useState(false);
   const [isManualSalesOpen, setIsManualSalesOpen] = useState(false);
+  const [manualSalesDefaultReturn, setManualSalesDefaultReturn] = useState(false);
   const [isManualPurchaseOpen, setIsManualPurchaseOpen] = useState(false);
   const [isGlobalCalendarOpen, setIsGlobalCalendarOpen] = useState(false);
 
@@ -165,26 +187,70 @@ export default function App() {
 
   // Sales Handlers
   const handleAddSalesRecords = (records: SalesRecord[], mode: SalesImportMode = 'append') => {
+    const { validRecords, errorMessage } = validateSalesRecordsFiscalYear(records, selectedFy);
+    if (validRecords.length === 0) {
+      if (errorMessage) {
+        showToast(errorMessage);
+      }
+      return;
+    }
+
+    const targetStationId = validRecords[0]?.stationId || activeCompany.id;
     let updated: SalesRecord[];
-    if (mode === 'replace' && activeCompany.id) {
-      const otherStations = salesRecords.filter((s) => s.stationId !== activeCompany.id);
-      updated = [...records, ...otherStations];
-      showToast(`Replaced Sales Register with ${records.length} invoice(s).`);
+    if (mode === 'replace' && targetStationId) {
+      const existingForTarget = salesRecords.filter(
+        (s) => s.stationId === targetStationId && doesRecordMatchFiscalYear(s, selectedFy)
+      );
+      const prevRefs: Record<string, string> = {};
+      existingForTarget.forEach((r) => {
+        if ((r.isCreditNote || r.taxableAmount < 0) && r.billNo && r.originalInvoiceRef && r.originalInvoiceRef !== '-') {
+          prevRefs[r.billNo.trim().toUpperCase()] = r.originalInvoiceRef.trim();
+        }
+      });
+      const enrichedIncoming = enrichSalesReturnOriginalRefs(validRecords, prevRefs).records;
+      const preservedOther = salesRecords.filter(
+        (s) => s.stationId !== targetStationId || !doesRecordMatchFiscalYear(s, selectedFy)
+      );
+      updated = [...sortSalesRecordsWithReturnChronology(enrichedIncoming), ...preservedOther];
+      showToast(`Replaced ${selectedFy} Sales Register with ${validRecords.length} invoice(s).`);
     } else if (mode === 'merge') {
       const getSig = (r: SalesRecord) =>
-        `${(r.billNo || '').trim().toLowerCase()}|${(r.nepaliDate || r.date || '').trim()}|${(r.product || '').trim().toLowerCase()}`;
-      const existingSigs = new Set(currentSales.map(getSig));
-      const uniqueNew = records.filter((r) => !existingSigs.has(getSig(r)));
-      const skipped = records.length - uniqueNew.length;
-      updated = [...uniqueNew, ...salesRecords];
-      showToast(
-        skipped > 0
-          ? `Added ${uniqueNew.length} new voucher(s); skipped ${skipped} duplicate(s).`
-          : `Added ${uniqueNew.length} new sales invoice(s) in Sales Register.`
+        `${(r.billNo || '').trim().toLowerCase()}|${(r.nepaliDate || r.date || '').trim().replace(/[-/]/g, '.')}|${(r.product || '').trim().toLowerCase()}|${r.isCreditNote ? 'cn' : 'si'}|${Math.round(Math.abs(r.taxableAmount) * 100)}`;
+      const getBillTypeKey = (r: SalesRecord) =>
+        `${(r.billNo || '').trim().toLowerCase()}|${r.isCreditNote ? 'cn' : 'si'}`;
+      const existingForTarget = fySales.filter((s) => s.stationId === targetStationId);
+      const existingSigs = new Set(existingForTarget.map(getSig));
+      const existingBillTypes = new Set(
+        existingForTarget.filter((r) => Boolean((r.billNo || '').trim())).map(getBillTypeKey)
       );
+      const incomingRefByBill: Record<string, string> = {};
+      validRecords.forEach((r) => {
+        if ((r.isCreditNote || r.taxableAmount < 0) && r.billNo && r.originalInvoiceRef && r.originalInvoiceRef !== '-') {
+          incomingRefByBill[r.billNo.trim().toUpperCase()] = r.originalInvoiceRef.trim();
+        }
+      });
+      const uniqueNew = validRecords.filter(
+        (r) =>
+          !existingSigs.has(getSig(r)) &&
+          !((r.billNo || '').trim() && existingBillTypes.has(getBillTypeKey(r)))
+      );
+      const skipped = validRecords.length - uniqueNew.length;
+      const combined = sortSalesRecordsWithReturnChronology([...uniqueNew, ...salesRecords]);
+      const enriched = enrichSalesReturnOriginalRefs(combined, incomingRefByBill);
+      updated = enriched.records;
+      if (uniqueNew.length === 0 && enriched.updatedCount > 0) {
+        showToast(`Backfilled ${enriched.updatedCount} Original Invoice Ref(s) onto existing returns.`);
+      } else {
+        showToast(
+          skipped > 0
+            ? `Added ${uniqueNew.length} new voucher(s); skipped ${skipped} duplicate(s)${enriched.updatedCount > 0 ? ` & updated ${enriched.updatedCount} ref(s)` : ''}.`
+            : `Added ${uniqueNew.length} new sales invoice(s) in Sales Register.`
+        );
+      }
     } else {
-      updated = [...records, ...salesRecords];
-      showToast(`Recorded ${records.length} sales invoice(s) in Sales Register.`);
+      const combined = sortSalesRecordsWithReturnChronology([...validRecords, ...salesRecords]);
+      updated = enrichSalesReturnOriginalRefs(combined).records;
+      showToast(`Recorded ${validRecords.length} sales invoice(s) in Sales Register.`);
     }
     setSalesRecords(updated);
     saveStoredSales(updated);
@@ -199,18 +265,49 @@ export default function App() {
 
   const handleClearSalesForStation = () => {
     if (!activeCompany.id) return;
-    const updated = salesRecords.filter((s) => s.stationId !== activeCompany.id);
+    const updated = salesRecords.filter(
+      (s) => s.stationId !== activeCompany.id || !doesRecordMatchFiscalYear(s, selectedFy)
+    );
     setSalesRecords(updated);
     saveStoredSales(updated);
-    showToast(`Cleared Sales Register for ${activeCompany.name}.`);
+    showToast(`Cleared ${selectedFy} Sales Register for ${activeCompany.name}.`);
   };
 
   // Purchase Handlers
-  const handleAddPurchaseRecords = (records: PurchaseRecord[]) => {
-    const updated = [...records, ...purchaseRecords];
-    setPurchaseRecords(updated);
-    saveStoredPurchases(updated);
-    showToast(`Committed ${records.length} NOC chalan(s) to Purchase Register.`);
+  const handleAddPurchaseRecords = (
+    records: PurchaseRecord[],
+    options?: { replaceSynced?: boolean }
+  ) => {
+    if (options?.replaceSynced && activeCompany.id) {
+      const { merged, addedCount, replacedSyncedCount } = reconcileLiveNocPurchaseRecords(
+        purchaseRecords,
+        records,
+        activeCompany.id,
+        selectedFy
+      );
+      setPurchaseRecords(merged);
+      saveStoredPurchases(merged);
+      setNocLastSyncTimestamp(activeCompany.id, selectedFy);
+      showToast(
+        replacedSyncedCount > 0
+          ? `Reconciled ${addedCount} verified NOC purchase(s) (replaced ${replacedSyncedCount} previously synced record(s)).`
+          : `Synced ${addedCount} verified NOC purchase(s) into Purchase Register.`
+      );
+      return;
+    }
+
+    const { merged, added, skipped } = mergeUniquePurchaseRecords(purchaseRecords, records);
+    if (added.length > 0) {
+      setPurchaseRecords(merged);
+      saveStoredPurchases(merged);
+    }
+    showToast(
+      skipped.length > 0
+        ? added.length > 0
+          ? `Committed ${added.length} new purchase record(s); skipped ${skipped.length} duplicate(s).`
+          : `All ${skipped.length} purchase transaction(s) already exist in Purchase Register (skipped duplicates).`
+        : `Committed ${added.length} NOC chalan(s) to Purchase Register.`
+    );
   };
 
   const handleDeletePurchaseRecord = (id: string) => {
@@ -222,10 +319,12 @@ export default function App() {
 
   const handleClearPurchasesForStation = () => {
     if (!activeCompany.id) return;
-    const updated = purchaseRecords.filter((p) => p.stationId !== activeCompany.id);
+    const updated = purchaseRecords.filter(
+      (p) => p.stationId !== activeCompany.id || !doesRecordMatchFiscalYear(p, selectedFy)
+    );
     setPurchaseRecords(updated);
     saveStoredPurchases(updated);
-    showToast(`Cleared Purchase Register for ${activeCompany.name}.`);
+    showToast(`Cleared ${selectedFy} Purchase Register for ${activeCompany.name}.`);
   };
 
   const handleResetData = () => {
@@ -243,6 +342,481 @@ export default function App() {
     setSalesRecords(remoteSales);
     setActiveCompanyId('co-1');
     showToast('Successfully pulled 5 petrol pumps with logins and real data from pumpvat-stock.ai.studio!');
+  };
+
+  // Refs for fresh state access inside global Chrome extension message listeners
+  const companiesRef = useRef(companies);
+  const salesRecordsRef = useRef(salesRecords);
+  const purchaseRecordsRef = useRef(purchaseRecords);
+  const activeCompanyRef = useRef(activeCompany);
+  const selectedFyRef = useRef(selectedFy);
+  const nocBgSyncInFlightRef = useRef(false);
+  const processedCaptureIdsRef = useRef<Set<string>>(new Set());
+  const spasSyncAckedRef = useRef(false);
+  const extensionInstalledRef = useRef(false);
+  const spasSyncTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const spasSyncMaxTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const spasSyncTriggeredAtRef = useRef<number>(0);
+
+  companiesRef.current = companies;
+  salesRecordsRef.current = salesRecords;
+  purchaseRecordsRef.current = purchaseRecords;
+  activeCompanyRef.current = activeCompany;
+  selectedFyRef.current = selectedFy;
+
+  const handleSpasCapturedPayload = useCallback((rawPayload: any) => {
+    if (!rawPayload || typeof rawPayload !== 'object') return;
+    const captureId = String(rawPayload.captureId || '');
+    if (captureId && processedCaptureIdsRef.current.has(captureId)) return;
+
+    setIsSyncingSpas(false);
+    if (spasSyncMaxTimerRef.current) {
+      clearTimeout(spasSyncMaxTimerRef.current);
+      spasSyncMaxTimerRef.current = null;
+    }
+
+    const currentCompanies = companiesRef.current;
+    const fallbackComp = activeCompanyRef.current;
+    const fy = selectedFyRef.current;
+
+    const fileName = String(rawPayload.fileName || 'SalesVatRegister.xls');
+    const sourceUrl = String(rawPayload.sourceUrl || '');
+    const hintCompanyName = String(rawPayload.hintCompanyName || rawPayload.companyName || rawPayload.pageTitle || '');
+    const hintPan = String(rawPayload.hintPan || rawPayload.pan || '');
+
+    let bytes: Uint8Array | undefined;
+    try {
+      if (rawPayload.bytes instanceof Uint8Array) {
+        bytes = rawPayload.bytes;
+      } else if (Array.isArray(rawPayload.bytes)) {
+        bytes = new Uint8Array(rawPayload.bytes);
+      } else if (typeof rawPayload.dataUrl === 'string' && rawPayload.dataUrl.length > 0) {
+        bytes = base64ToUint8Array(rawPayload.dataUrl);
+      } else if (typeof rawPayload.base64Data === 'string' && rawPayload.base64Data.length > 0) {
+        bytes = base64ToUint8Array(rawPayload.base64Data);
+      } else if (typeof rawPayload.base64 === 'string' && rawPayload.base64.length > 0) {
+        bytes = base64ToUint8Array(rawPayload.base64);
+      }
+    } catch {
+      bytes = undefined;
+    }
+
+    const explicitMatch = matchCompanyForSpasDownload({
+      fileName,
+      sourceUrl,
+      bytes,
+      hintCompanyName,
+      hintPan,
+      companies: currentCompanies,
+    });
+
+    // Deterministic company identification: require explicit match from SPAS URL/PAN/name when sourceUrl exists;
+    // only use active station if watching a local folder without sourceUrl or only 1 pump exists.
+    const matchedCompany =
+      explicitMatch ||
+      (!sourceUrl && fallbackComp.id ? fallbackComp : currentCompanies.length === 1 ? currentCompanies[0] : undefined);
+
+    if (captureId) {
+      processedCaptureIdsRef.current.add(captureId);
+      window.postMessage({ type: 'AUTOVAT_SPAS_ACK', captureId }, '*');
+    }
+
+    if (!matchedCompany || !matchedCompany.id) {
+      const targetCompId = fallbackComp.id || '';
+      setCurrentTab('sales');
+      setPendingSpasReview({
+        fileName,
+        sourceUrl,
+        matchedCompanyId: targetCompId,
+        records: [],
+        error:
+          currentCompanies.length === 0
+            ? `Captured "${fileName}", but no petrol pump company is configured yet.`
+            : `Captured "${fileName}" from ${sourceUrl || 'SPAS'}, but could not verify its registered petrol pump. Save the matching SPAS URL or PAN in Settings first.`,
+      });
+      setIsImportSalesOpen(true);
+      showToast(`Could not match "${fileName}" to a registered petrol pump.`);
+      return;
+    }
+
+    let parsedRecords: SalesRecord[] = [];
+    let parseDiagnostics: SalesParseDiagnostics | undefined;
+    const rawReturnRefMap =
+      rawPayload.returnRefMap && typeof rawPayload.returnRefMap === 'object'
+        ? (rawPayload.returnRefMap as Record<string, string>)
+        : undefined;
+    if (bytes && bytes.length > 0) {
+      const parsed = parseSalesSpreadsheetBytes(
+        bytes,
+        fileName,
+        matchedCompany.id,
+        fy,
+        'Auto-captured from SPAS'
+      );
+      parsedRecords = enrichSalesReturnOriginalRefs(parsed.records, rawReturnRefMap).records;
+      parseDiagnostics = parsed.diagnostics;
+    } else if (typeof rawPayload.text === 'string' && rawPayload.text.trim()) {
+      const parsed = parseCopiedSalesTableText(rawPayload.text, matchedCompany.id, fy);
+      parsedRecords = enrichSalesReturnOriginalRefs(parsed.records, rawReturnRefMap).records;
+      parseDiagnostics = parsed.diagnostics;
+    } else if (Array.isArray(rawPayload.records) && rawPayload.records.length > 0) {
+      parsedRecords = enrichSalesReturnOriginalRefs(
+        rawPayload.records.map((r: SalesRecord) => ({
+          ...r,
+          stationId: matchedCompany.id,
+          fiscalYear: r.fiscalYear || fy,
+        })),
+        rawReturnRefMap
+      ).records;
+    }
+
+    setActiveCompanyId(matchedCompany.id);
+    saveActiveStationId(matchedCompany.id);
+    setCurrentTab('sales');
+
+    if (parsedRecords.length === 0) {
+      setPendingSpasReview({
+        fileName,
+        sourceUrl,
+        matchedCompanyId: matchedCompany.id,
+        records: [],
+        diagnostics: parseDiagnostics,
+        error: `Captured "${fileName}" for ${matchedCompany.name}, but no valid sales invoice rows were detected inside this file.`,
+      });
+      setIsImportSalesOpen(true);
+      showToast(`Captured ${fileName}, but no valid invoice rows were found.`);
+      return;
+    }
+
+    const fyValidation = validateSalesRecordsFiscalYear(parsedRecords, fy);
+    if (fyValidation.validRecords.length === 0) {
+      spasSyncTriggeredAtRef.current = 0;
+      setPendingSpasReview({
+        fileName,
+        sourceUrl,
+        matchedCompanyId: matchedCompany.id,
+        records: [],
+        diagnostics: parseDiagnostics,
+        error: fyValidation.errorMessage,
+      });
+      setIsImportSalesOpen(true);
+      showToast(`Blocked ${fileName}: Fiscal Year mismatch with ${fy}.`);
+      return;
+    }
+
+    const isFromSyncButton =
+      spasSyncTriggeredAtRef.current > 0 && Date.now() - spasSyncTriggeredAtRef.current < 180000;
+    spasSyncTriggeredAtRef.current = 0;
+
+    let finalRecords = fyValidation.validRecords;
+    let reviewWarning = fyValidation.errorMessage;
+    if (isFromSyncButton) {
+      const monthBounds = getRunningNepaliMonthAdBounds(fy);
+      const monthOnlyRecords = fyValidation.validRecords.filter((r) => {
+        const bsClean = (r.nepaliDate || '').trim().replace(/[/-]/g, '.');
+        if (/^20\d{2}\.\d{2}\.\d{2}/.test(bsClean)) {
+          return bsClean >= monthBounds.bsStart;
+        }
+        return r.date ? r.date >= monthBounds.startAd : false;
+      });
+      if (monthOnlyRecords.length === 0) {
+        setPendingSpasReview({
+          fileName,
+          sourceUrl,
+          matchedCompanyId: matchedCompany.id,
+          records: [],
+          diagnostics: parseDiagnostics,
+          error: `No vouchers found for the running Nepali month (${monthBounds.monthName}: ${monthBounds.bsStart} → ${monthBounds.bsEnd}) inside "${fileName}".`,
+        });
+        setIsImportSalesOpen(true);
+        showToast(`No ${monthBounds.monthName} vouchers found in ${fileName}.`);
+        return;
+      }
+      if (monthOnlyRecords.length < fyValidation.validRecords.length) {
+        const skippedEarlier = fyValidation.validRecords.length - monthOnlyRecords.length;
+        const monthMsg = `Scoped to running Nepali month (${monthBounds.monthName}: ${monthBounds.bsStart} → ${monthBounds.bsEnd}); skipped ${skippedEarlier} earlier-month row(s).`;
+        reviewWarning = reviewWarning ? `${reviewWarning} ${monthMsg}` : monthMsg;
+      }
+      finalRecords = monthOnlyRecords;
+    }
+
+    setPendingSpasReview({
+      fileName,
+      sourceUrl,
+      matchedCompanyId: matchedCompany.id,
+      records: finalRecords,
+      diagnostics: parseDiagnostics,
+      warning: reviewWarning,
+    });
+    setIsImportSalesOpen(true);
+    showToast(`Captured ${fileName} for ${matchedCompany.name} — review and confirm to load.`);
+  }, []);
+
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      const data = event.data;
+      if (!data || typeof data !== 'object') return;
+      if (data.type === 'AUTOVAT_EXTENSION_HELLO') {
+        extensionInstalledRef.current = true;
+        return;
+      }
+      if (data.type === 'AUTOVAT_SYNC_ACK') {
+        spasSyncAckedRef.current = true;
+        if (spasSyncTimeoutRef.current) {
+          clearTimeout(spasSyncTimeoutRef.current);
+          spasSyncTimeoutRef.current = null;
+        }
+        const monthBounds = getRunningNepaliMonthAdBounds(selectedFyRef.current);
+        showToast(
+          `Opening SPAS (${monthBounds.monthName}: ${monthBounds.bsStart} → ${monthBounds.bsEnd}) & auto-downloading Itemwise Register...`
+        );
+        return;
+      }
+      if (data.type === 'AUTOVAT_SYNC_ERROR') {
+        spasSyncAckedRef.current = false;
+        setIsSyncingSpas(false);
+        spasSyncTriggeredAtRef.current = 0;
+        if (spasSyncTimeoutRef.current) {
+          clearTimeout(spasSyncTimeoutRef.current);
+          spasSyncTimeoutRef.current = null;
+        }
+        showToast('Chrome Extension was updated — refresh this AutoVAT page (F5) once, then click Sync SPAS.');
+        return;
+      }
+      if (data.type === 'AUTOVAT_RETURN_REFS_RESULT' && data.refMap && typeof data.refMap === 'object') {
+        const refMap = data.refMap as Record<string, string>;
+        if (Object.keys(refMap).length > 0) {
+          const { records: enriched, updatedCount } = enrichSalesReturnOriginalRefs(salesRecordsRef.current, refMap);
+          if (updatedCount > 0) {
+            setSalesRecords(enriched);
+            saveStoredSales(enriched);
+            showToast(`Refetched ${updatedCount} Original Invoice Ref(s) from SPAS.`);
+          }
+        }
+        return;
+      }
+      if (
+        data.type === 'AUTOVAT_SPAS_DOWNLOAD' ||
+        data.type === 'SPAS_FILE_CAPTURED' ||
+        data.type === 'SPAS_DOWNLOAD_CAPTURED' ||
+        data.type === 'SPAS_SALES_SYNC'
+      ) {
+        handleSpasCapturedPayload(data.payload || data);
+      }
+    };
+
+    const onCustomEvent = (ev: Event) => {
+      const ce = ev as CustomEvent;
+      if (ce.detail) {
+        handleSpasCapturedPayload(ce.detail);
+      }
+    };
+
+    let bc: BroadcastChannel | null = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        bc = new BroadcastChannel('autovat_spas_sync');
+        bc.onmessage = (ev) => {
+          if (ev.data) handleSpasCapturedPayload(ev.data.payload || ev.data);
+        };
+      }
+    } catch {
+      bc = null;
+    }
+
+    window.addEventListener('message', onMessage);
+    window.addEventListener('autovat-spas-download', onCustomEvent);
+    window.addEventListener('spas-download-captured', onCustomEvent);
+
+    // Notify Chrome extension bridge that this tab is ready and share running Nepali month bounds
+    const bounds = getRunningNepaliMonthAdBounds(selectedFyRef.current);
+    window.postMessage({ type: 'AUTOVAT_FY_CONFIG', config: bounds }, '*');
+    window.postMessage({ type: 'AUTOVAT_APP_READY' }, '*');
+    const readyTimer = setTimeout(() => {
+      window.postMessage({ type: 'AUTOVAT_FY_CONFIG', config: getRunningNepaliMonthAdBounds(selectedFyRef.current) }, '*');
+      window.postMessage({ type: 'AUTOVAT_APP_READY' }, '*');
+    }, 1000);
+
+    return () => {
+      clearTimeout(readyTimer);
+      if (spasSyncTimeoutRef.current) clearTimeout(spasSyncTimeoutRef.current);
+      if (spasSyncMaxTimerRef.current) clearTimeout(spasSyncMaxTimerRef.current);
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      window.removeEventListener('message', onMessage);
+      window.removeEventListener('autovat-spas-download', onCustomEvent);
+      window.removeEventListener('spas-download-captured', onCustomEvent);
+      if (bc) bc.close();
+    };
+  }, [handleSpasCapturedPayload, showToast]);
+
+  // Keep Chrome extension synced with running Nepali month whenever Fiscal Year changes
+  useEffect(() => {
+    const bounds = getRunningNepaliMonthAdBounds(selectedFy);
+    window.postMessage({ type: 'AUTOVAT_FY_CONFIG', config: bounds }, '*');
+  }, [selectedFy]);
+
+  // Hourly background NOC Portal sync (runs at most once per hour per station/FY, or whenever user requests manually)
+  useEffect(() => {
+    if (!activeCompany.id || !activeCompany.portalUsername || !activeCompany.portalPassword) {
+      return;
+    }
+
+    let cancelled = false;
+
+    const runScheduledBackgroundNocSync = async () => {
+      if (cancelled || nocBgSyncInFlightRef.current) return;
+      const comp = activeCompanyRef.current;
+      const fy = selectedFyRef.current;
+      if (!comp.id || !comp.portalUsername || !comp.portalPassword) return;
+
+      const lastSyncedAt = getNocLastSyncTimestamp(comp.id, fy);
+      if (Date.now() - lastSyncedAt < NOC_BACKGROUND_SYNC_INTERVAL_MS) {
+        return;
+      }
+
+      nocBgSyncInFlightRef.current = true;
+      try {
+        const result = await fetchLiveNocPortalSync(
+          comp,
+          fy,
+          comp.depot || 'Bagmati Provincial Office (Thankot)',
+          {
+            scope: 'full_fy',
+            portalUsername: comp.portalUsername,
+            portalPassword: comp.portalPassword,
+          }
+        );
+
+        if (cancelled || !result.records || result.records.length === 0) return;
+
+        // Re-check active company/FY didn't switch mid-flight before reconciling
+        const currentComp = activeCompanyRef.current;
+        const currentFy = selectedFyRef.current;
+        if (currentComp.id !== comp.id || currentFy !== fy) return;
+
+        const preview = reconcileLiveNocPurchaseRecords(
+          purchaseRecordsRef.current,
+          result.records,
+          comp.id,
+          fy
+        );
+        const netDelta = preview.addedCount - preview.replacedSyncedCount;
+
+        setPurchaseRecords((prev) => {
+          const { merged } = reconcileLiveNocPurchaseRecords(
+            prev,
+            result.records,
+            comp.id,
+            fy
+          );
+          saveStoredPurchases(merged);
+          return merged;
+        });
+
+        setNocLastSyncTimestamp(comp.id, fy, Date.now());
+
+        if (netDelta > 0) {
+          showToast(`Hourly NOC sync updated ${result.records.length} purchase invoice(s) (+${netDelta} new).`);
+        }
+      } catch {
+        // Silent in background if portal/network is temporarily unavailable; user can still click Sync NOC anytime
+      } finally {
+        nocBgSyncInFlightRef.current = false;
+      }
+    };
+
+    const startupTimer = setTimeout(runScheduledBackgroundNocSync, 1500);
+    const intervalTimer = setInterval(runScheduledBackgroundNocSync, 60 * 1000);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        runScheduledBackgroundNocSync();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(startupTimer);
+      clearInterval(intervalTimer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [activeCompany.id, activeCompany.portalUsername, activeCompany.portalPassword, selectedFy, showToast]);
+
+  const handleSyncSpasItemwise = () => {
+    if (!activeCompany.id || !activeCompany.softwareHostUrl) {
+      showToast("Configure this pump's SPAS portal URL in Settings first.");
+      setIsSettingsOpen(true);
+      return;
+    }
+    spasSyncAckedRef.current = false;
+    spasSyncTriggeredAtRef.current = Date.now();
+    if (spasSyncTimeoutRef.current) clearTimeout(spasSyncTimeoutRef.current);
+    if (spasSyncMaxTimerRef.current) clearTimeout(spasSyncMaxTimerRef.current);
+
+    const monthBounds = getRunningNepaliMonthAdBounds(selectedFy);
+    setIsSyncingSpas(true);
+    showToast(`Starting SPAS sync (${monthBounds.monthName}: ${monthBounds.bsStart} → ${monthBounds.bsEnd})...`);
+
+    window.postMessage(
+      {
+        type: 'AUTOVAT_START_SPAS_SYNC',
+        payload: {
+          targetUrl: activeCompany.softwareHostUrl,
+          username: activeCompany.softwareUsername || '',
+          password: activeCompany.softwarePassword || '',
+          companyId: activeCompany.id,
+          companyName: activeCompany.name,
+          fyConfig: monthBounds,
+        },
+      },
+      '*'
+    );
+
+    spasSyncTimeoutRef.current = setTimeout(() => {
+      if (!spasSyncAckedRef.current) {
+        setIsSyncingSpas(false);
+        spasSyncTriggeredAtRef.current = 0;
+        showToast(
+          extensionInstalledRef.current
+            ? 'Extension was reloaded — press F5 to refresh this AutoVAT page once, then click Sync SPAS.'
+            : 'SPAS extension not detected on this tab. Open Settings to install/reload Extension v2.2.5, then refresh this page (F5).'
+        );
+      }
+    }, 4000);
+
+    spasSyncMaxTimerRef.current = setTimeout(() => {
+      setIsSyncingSpas(false);
+    }, 35000);
+  };
+
+  const handleRefetchReturnOriginalRefs = () => {
+    const { records: enriched, updatedCount } = enrichSalesReturnOriginalRefs(salesRecordsRef.current);
+    if (updatedCount > 0) {
+      setSalesRecords(enriched);
+      saveStoredSales(enriched);
+      showToast(`Refetched ${updatedCount} Original Invoice (Ref) number(s) onto Sales Returns.`);
+    } else {
+      const remainingMissing = currentSales.filter(
+        (r) =>
+          (r.isCreditNote || r.taxableAmount < 0) &&
+          (!r.originalInvoiceRef || r.originalInvoiceRef.trim() === '' || r.originalInvoiceRef.trim() === '-')
+      ).length;
+      if (remainingMissing === 0) {
+        showToast('All Sales Return Original Invoice (Ref) numbers are already populated.');
+      } else {
+        showToast('Checking open SPAS tab for missing Ref numbers (or merge SPAS Excel export to backfill).');
+      }
+    }
+    window.postMessage(
+      {
+        type: 'AUTOVAT_FETCH_RETURN_REFS',
+        payload: {
+          targetUrl: activeCompany.softwareHostUrl || '',
+          companyId: activeCompany.id,
+        },
+      },
+      '*'
+    );
   };
 
   // Canvas background matching the subtle blue-grey theme in the screenshots
@@ -313,8 +887,13 @@ export default function App() {
             company={activeCompany}
             records={currentSales}
             fiscalYear={selectedFy}
-            onOpenManualEntry={() => setIsManualSalesOpen(true)}
+            onOpenManualEntry={() => {
+              setManualSalesDefaultReturn(false);
+              setIsManualSalesOpen(true);
+            }}
             onOpenImportModal={() => setIsImportSalesOpen(true)}
+            onSyncSpasItemwise={handleSyncSpasItemwise}
+            isSyncingSpas={isSyncingSpas}
             onDeleteRecord={handleDeleteSalesRecord}
             onClearAll={handleClearSalesForStation}
           />
@@ -339,7 +918,13 @@ export default function App() {
             sales={currentSales}
             purchases={currentPurchases}
             fiscalYear={selectedFy}
-            onOpenManualEntry={() => setIsManualSalesOpen(true)}
+            onOpenManualEntry={() => {
+              setManualSalesDefaultReturn(true);
+              setIsManualSalesOpen(true);
+            }}
+            onOpenImportModal={() => setIsImportSalesOpen(true)}
+            onRestoreReturns={(recs) => handleAddSalesRecords(recs, 'merge')}
+            onRefetchOriginalRefs={handleRefetchReturnOriginalRefs}
           />
         )}
 
@@ -396,8 +981,8 @@ export default function App() {
               setIsAddStationOpen(true);
             }}
             onPullRemotePumps={handlePullRemoteData}
-            sales={salesRecords}
-            purchases={purchaseRecords}
+            sales={fySales}
+            purchases={fyPurchases}
           />
         )}
       </div>
@@ -431,6 +1016,12 @@ export default function App() {
           setEditingStation(comp);
           setIsAddStationOpen(true);
         }}
+        onSaveStation={handleSaveCompany}
+        onOpenSalesImport={() => {
+          setIsSettingsOpen(false);
+          setCurrentTab('sales');
+          setIsImportSalesOpen(true);
+        }}
         onOpenCalendarModal={() => setIsGlobalCalendarOpen(true)}
         onPullRemotePumps={handlePullRemoteData}
         onResetData={handleResetData}
@@ -449,16 +1040,24 @@ export default function App() {
         onClose={() => setIsNocSyncOpen(false)}
         activeCompany={activeCompany}
         fiscalYear={selectedFy}
+        existingRecords={currentPurchases}
         onSyncComplete={handleAddPurchaseRecords}
       />
 
       <ImportSalesModal
         isOpen={isImportSalesOpen}
-        onClose={() => setIsImportSalesOpen(false)}
+        onClose={() => {
+          setIsImportSalesOpen(false);
+          setPendingSpasReview(null);
+        }}
         activeCompany={activeCompany}
         fiscalYear={selectedFy}
         existingRecords={currentSales}
         onImportSuccess={handleAddSalesRecords}
+        pendingSpasReview={pendingSpasReview}
+        onClearPendingReview={() => setPendingSpasReview(null)}
+        onSyncSpasItemwise={handleSyncSpasItemwise}
+        isSyncingSpas={isSyncingSpas}
       />
 
       <ImportPurchasesModal
@@ -466,6 +1065,7 @@ export default function App() {
         onClose={() => setIsImportPurchasesOpen(false)}
         activeCompany={activeCompany}
         fiscalYear={selectedFy}
+        existingRecords={currentPurchases}
         onImportSuccess={handleAddPurchaseRecords}
       />
 
@@ -474,6 +1074,7 @@ export default function App() {
         onClose={() => setIsManualSalesOpen(false)}
         activeCompany={activeCompany}
         fiscalYear={selectedFy}
+        defaultIsCreditNote={manualSalesDefaultReturn}
         onSave={(rec) => handleAddSalesRecords([rec])}
       />
 

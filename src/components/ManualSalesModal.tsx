@@ -1,13 +1,15 @@
 import React, { useState } from 'react';
 import { Company, SalesRecord, FuelType } from '../types';
 import { calculateVatBreakdown, formatRs } from '../utils/vatAndStockCalculations';
-import { X, PlusCircle } from 'lucide-react';
+import { doesRecordMatchFiscalYear, getRecordFiscalStartYear, formatFiscalYearLabel, mapAdDateToBs } from '../utils/nepalCalendar';
+import { X, PlusCircle, AlertCircle } from 'lucide-react';
 
 interface ManualSalesModalProps {
   isOpen: boolean;
   onClose: () => void;
   activeCompany: Company;
   fiscalYear: string;
+  defaultIsCreditNote?: boolean;
   onSave: (record: SalesRecord) => void;
 }
 
@@ -16,9 +18,11 @@ export const ManualSalesModal: React.FC<ManualSalesModalProps> = ({
   onClose,
   activeCompany,
   fiscalYear,
+  defaultIsCreditNote = false,
   onSave,
 }) => {
   const [billNo, setBillNo] = useState('');
+  const [originalInvoiceRef, setOriginalInvoiceRef] = useState('');
   const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
   const [nepaliDate, setNepaliDate] = useState('');
   const [customer, setCustomer] = useState('Counter Cash Sales');
@@ -26,8 +30,16 @@ export const ManualSalesModal: React.FC<ManualSalesModalProps> = ({
   const [product, setProduct] = useState<FuelType>('MS');
   const [quantityL, setQuantityL] = useState('100');
   const [rate, setRate] = useState('181.00');
-  const [isCreditNote, setIsCreditNote] = useState(false);
+  const [isCreditNote, setIsCreditNote] = useState(defaultIsCreditNote);
   const [notes, setNotes] = useState('');
+  const [fyError, setFyError] = useState<string | null>(null);
+
+  React.useEffect(() => {
+    if (isOpen) {
+      setIsCreditNote(defaultIsCreditNote);
+      setFyError(null);
+    }
+  }, [isOpen, defaultIsCreditNote]);
 
   if (!isOpen) return null;
 
@@ -39,22 +51,43 @@ export const ManualSalesModal: React.FC<ManualSalesModalProps> = ({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!billNo.trim()) return;
+    setFyError(null);
+
+    const resolvedNepali = nepaliDate.trim() || mapAdDateToBs(date).bsDate;
+    const candidate = {
+      billNo: billNo.trim(),
+      date,
+      nepaliDate: resolvedNepali,
+      fiscalYear,
+    };
+
+    if (!doesRecordMatchFiscalYear(candidate, fiscalYear)) {
+      const startYear = getRecordFiscalStartYear(candidate);
+      const recFy = startYear ? formatFiscalYearLabel(startYear) : 'another Fiscal Year';
+      setFyError(`Date ${resolvedNepali} belongs to ${recFy}, not active ${fiscalYear}. Mismatched fiscal year data is not allowed.`);
+      return;
+    }
+
+    const signedGross = isCreditNote ? -Math.abs(Number(gross.toFixed(2))) : Number(gross.toFixed(2));
+    const signedTaxable = isCreditNote ? -Math.abs(taxableAmount) : taxableAmount;
+    const signedVat = isCreditNote ? -Math.abs(vatAmount) : vatAmount;
 
     const record: SalesRecord = {
       id: `sales-manual-${Date.now()}`,
       stationId: activeCompany.id,
       fiscalYear,
       billNo: billNo.trim(),
+      originalInvoiceRef: isCreditNote && originalInvoiceRef.trim() ? originalInvoiceRef.trim() : undefined,
       date,
-      nepaliDate: nepaliDate.trim() || date,
+      nepaliDate: resolvedNepali,
       customer: customer.trim() || 'Counter Cash Sales',
       customerPan: customerPan.trim() || undefined,
       product,
-      quantityL: Number(qty.toFixed(2)),
-      rate: Number(unitRate.toFixed(2)),
-      grossSales: Number(gross.toFixed(2)),
-      taxableAmount,
-      vatAmount,
+      quantityL: Number(Math.abs(qty).toFixed(2)),
+      rate: Number(Math.abs(unitRate).toFixed(2)),
+      grossSales: signedGross,
+      taxableAmount: signedTaxable,
+      vatAmount: signedVat,
       isCreditNote,
       notes: notes.trim() || undefined,
     };
@@ -133,8 +166,23 @@ export const ManualSalesModal: React.FC<ManualSalesModalProps> = ({
                 <option value="HSD">Diesel (HSD)</option>
                 <option value="Speed">Speed Premium</option>
                 <option value="Lubricants">Lubricants / Engine Oil</option>
+                <option value="Bike">Bike / Vehicle Adjustment</option>
+                <option value="Other">Other / Amount Adjustment</option>
               </select>
             </div>
+
+            {isCreditNote && (
+              <div className="col-span-2">
+                <label className="block text-slate-700 dark:text-slate-400 font-medium mb-1">Original Invoice Ref (Optional)</label>
+                <input
+                  type="text"
+                  value={originalInvoiceRef}
+                  onChange={(e) => setOriginalInvoiceRef(e.target.value)}
+                  placeholder="e.g. SI8384-00192"
+                  className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded px-3 py-2 text-slate-900 dark:text-slate-100 font-mono"
+                />
+              </div>
+            )}
 
             <div>
               <label className="block text-slate-700 dark:text-slate-400 font-medium mb-1">Date (AD)</label>
@@ -207,6 +255,13 @@ export const ManualSalesModal: React.FC<ManualSalesModalProps> = ({
               <span className="font-mono text-slate-800 dark:text-slate-200 font-semibold">Rs. {formatRs(vatAmount)}</span>
             </div>
           </div>
+
+          {fyError && (
+            <div className="p-3 bg-rose-50 dark:bg-rose-950/70 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs rounded-lg flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{fyError}</span>
+            </div>
+          )}
 
           <div className="pt-2 flex justify-end gap-2">
             <button

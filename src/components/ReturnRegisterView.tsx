@@ -1,16 +1,26 @@
 import React, { useState } from 'react';
 import { Company, SalesRecord, PurchaseRecord } from '../types';
 import { formatRs, formatLiters } from '../utils/vatAndStockCalculations';
-import { exportSalesRegisterToExcel } from '../utils/storageAndExport';
-import { 
-  ArrowLeftRight, 
-  FileText, 
-  Fuel, 
-  Plus, 
-  ShieldCheck, 
+import {
+  exportSalesRegisterToExcel,
+  compareBillNumbersChronologically,
+  detectMissingReturnSequences,
+  AUTHENTIC_PUMP_SALES_RECORDS,
+} from '../utils/storageAndExport';
+import { doesRecordMatchFiscalYear } from '../utils/nepalCalendar';
+import {
+  ArrowLeftRight,
+  FileText,
+  Fuel,
+  Plus,
+  ShieldCheck,
   Download,
   Search,
-  X
+  X,
+  AlertCircle,
+  CheckCircle2,
+  Upload,
+  RefreshCw,
 } from 'lucide-react';
 import { ExcelColumnHeader } from './ExcelColumnHeader';
 
@@ -20,6 +30,9 @@ interface ReturnRegisterViewProps {
   purchases: PurchaseRecord[];
   fiscalYear: string;
   onOpenManualEntry: () => void;
+  onOpenImportModal?: () => void;
+  onRestoreReturns?: (records: SalesRecord[]) => void;
+  onRefetchOriginalRefs?: () => void;
 }
 
 export const ReturnRegisterView: React.FC<ReturnRegisterViewProps> = ({
@@ -28,13 +41,17 @@ export const ReturnRegisterView: React.FC<ReturnRegisterViewProps> = ({
   purchases,
   fiscalYear,
   onOpenManualEntry,
+  onOpenImportModal,
+  onRestoreReturns,
+  onRefetchOriginalRefs,
 }) => {
   const [returnType, setReturnType] = useState<'sales' | 'purchase'>('sales');
   const [searchTerm, setSearchTerm] = useState('');
+  const [auditMessage, setAuditMessage] = useState<string | null>(null);
 
-  // Excel-style interactive sorting and column filtering state
-  const [sortKey, setSortKey] = useState<string | null>('date');
-  const [sortDir, setSortDir] = useState<'asc' | 'desc' | null>('desc');
+  // Excel-style interactive sorting and column filtering state (strict bill number chronology by default)
+  const [sortKey, setSortKey] = useState<string | null>('billNo');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc' | null>('asc');
   const [columnFilters, setColumnFilters] = useState<Record<string, Set<string> | null>>({});
 
   const handleSort = (key: string) => {
@@ -62,13 +79,37 @@ export const ReturnRegisterView: React.FC<ReturnRegisterViewProps> = ({
   const handleClearAllFilters = () => {
     setColumnFilters({});
     setSearchTerm('');
-    setSortKey('date');
-    setSortDir('desc');
+    setSortKey('billNo');
+    setSortDir('asc');
   };
 
   // Filter actual return records from real uploaded or entered data
   const salesReturns = sales.filter((s) => s.isCreditNote || s.taxableAmount < 0);
   const purchaseReturns = purchases.filter((p) => p.isDebitNote || p.taxableAmount < 0);
+  const missingOriginalRefCount = React.useMemo(
+    () =>
+      salesReturns.filter(
+        (r) => !r.originalInvoiceRef || r.originalInvoiceRef.trim() === '' || r.originalInvoiceRef.trim() === '-'
+      ).length,
+    [salesReturns]
+  );
+
+  const missingSalesReturnBills = React.useMemo(
+    () => (returnType === 'sales' ? detectMissingReturnSequences(salesReturns) : []),
+    [returnType, salesReturns]
+  );
+
+  const recoverableBaselineReturns = React.useMemo(() => {
+    if (missingSalesReturnBills.length === 0) return [];
+    const missingSet = new Set(missingSalesReturnBills.map((b) => b.toUpperCase()));
+    return AUTHENTIC_PUMP_SALES_RECORDS.filter(
+      (r) =>
+        r.stationId === company.id &&
+        doesRecordMatchFiscalYear(r, fiscalYear) &&
+        (r.isCreditNote || r.taxableAmount < 0) &&
+        missingSet.has((r.billNo || '').trim().toUpperCase())
+    );
+  }, [missingSalesReturnBills, company.id, fiscalYear]);
 
   const baseReturnsData = returnType === 'sales' ? salesReturns : purchaseReturns;
 
@@ -132,7 +173,7 @@ export const ReturnRegisterView: React.FC<ReturnRegisterViewProps> = ({
       return true;
     });
 
-    // Sorting
+    // Sorting (maintaining strict bill number chronology)
     if (sortKey && sortDir) {
       result = [...result].sort((a, b) => {
         let cmp = 0;
@@ -144,13 +185,13 @@ export const ReturnRegisterView: React.FC<ReturnRegisterViewProps> = ({
         const dateB = b.nepaliDate || b.date || '';
 
         if (sortKey === 'date') {
-          cmp = dateA.localeCompare(dateB);
+          cmp = dateA.localeCompare(dateB) || compareBillNumbersChronologically(billA, billB);
         } else if (sortKey === 'billNo') {
-          cmp = billA.localeCompare(billB, undefined, { numeric: true });
+          cmp = compareBillNumbersChronologically(billA, billB);
         } else if (sortKey === 'particulars') {
-          cmp = partyA.localeCompare(partyB);
+          cmp = partyA.localeCompare(partyB) || compareBillNumbersChronologically(billA, billB);
         } else if (sortKey === 'product') {
-          cmp = (a.product || '').localeCompare(b.product || '');
+          cmp = (a.product || '').localeCompare(b.product || '') || compareBillNumbersChronologically(billA, billB);
         } else if (sortKey === 'quantityL') {
           cmp = (a.quantityL || 0) - (b.quantityL || 0);
         } else if (sortKey === 'taxableAmount') {
@@ -161,6 +202,12 @@ export const ReturnRegisterView: React.FC<ReturnRegisterViewProps> = ({
           cmp = (Math.abs(a.taxableAmount) + Math.abs(a.vatAmount)) - (Math.abs(b.taxableAmount) + Math.abs(b.vatAmount));
         }
         return sortDir === 'asc' ? cmp : -cmp;
+      });
+    } else {
+      result = [...result].sort((a, b) => {
+        const billA = ('billNo' in a ? a.billNo : a.chalanNo) || '';
+        const billB = ('billNo' in b ? b.billNo : b.chalanNo) || '';
+        return compareBillNumbersChronologically(billA, billB);
       });
     }
 
@@ -248,12 +295,40 @@ export const ReturnRegisterView: React.FC<ReturnRegisterViewProps> = ({
           </button>
 
           <button
-            onClick={() => alert(`Auditing duplicate return credit notes... ${baseReturnsData.length} records checked.`)}
-            className="flex items-center gap-1.5 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 px-3.5 py-1.5 rounded-xl text-xs font-bold transition shadow-xs"
+            type="button"
+            onClick={() => {
+              const billCounts = new Map<string, number>();
+              baseReturnsData.forEach((r) => {
+                const bill = (('billNo' in r ? r.billNo : r.chalanNo) || '').trim().toUpperCase();
+                if (bill) billCounts.set(bill, (billCounts.get(bill) || 0) + 1);
+              });
+              const multi = Array.from(billCounts.entries())
+                .filter(([, cnt]) => cnt > 1)
+                .map(([b, cnt]) => `${b} (${cnt} lines)`);
+              setAuditMessage(
+                multi.length > 0
+                  ? `Checked ${baseReturnsData.length} return line(s): Multi-line bill(s) found (${multi.join(', ')}).`
+                  : `Checked ${baseReturnsData.length} return line(s): No duplicate return bills found.`
+              );
+            }}
+            className="flex items-center gap-1.5 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 px-3.5 py-1.5 rounded-xl text-xs font-bold transition shadow-xs cursor-pointer"
           >
             <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
             <span>Audit Duplicates</span>
           </button>
+
+          {returnType === 'sales' && onRefetchOriginalRefs && (
+            <button
+              type="button"
+              onClick={onRefetchOriginalRefs}
+              className="flex items-center gap-1.5 bg-white dark:bg-slate-800 hover:bg-sky-50 dark:hover:bg-slate-700 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800 px-3.5 py-1.5 rounded-xl text-xs font-bold transition shadow-xs cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>
+                Refetch Ref Invoices{missingOriginalRefCount > 0 ? ` (${missingOriginalRefCount})` : ''}
+              </span>
+            </button>
+          )}
 
           <button
             onClick={() => exportSalesRegisterToExcel(filteredReturns as SalesRecord[], company, fiscalYear)}
@@ -339,6 +414,62 @@ export const ReturnRegisterView: React.FC<ReturnRegisterViewProps> = ({
           </div>
         </div>
       </div>
+
+      {auditMessage && (
+        <div className="px-4 py-2.5 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 rounded-xl text-xs text-emerald-900 dark:text-emerald-200 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>{auditMessage}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setAuditMessage(null)}
+            className="p-1 text-emerald-700 dark:text-emerald-300 hover:opacity-75 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {returnType === 'sales' && missingSalesReturnBills.length > 0 && (
+        <div className="p-4 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800/70 rounded-2xl text-xs text-amber-950 dark:text-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <div className="font-bold">
+                Missing Return Sequence: {missingSalesReturnBills.join(', ')}
+              </div>
+              <p className="text-[11px] text-amber-800 dark:text-amber-300 mt-0.5">
+                SPAS&apos;s <span className="font-mono">Itemwise Register</span> export omits non-inventory / amount-adjustment credit notes (such as <span className="font-mono font-semibold">{missingSalesReturnBills.join(', ')}</span>), whereas SPAS&apos;s <span className="font-semibold">Excel (SalesVatRegister)</span> export includes them.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {recoverableBaselineReturns.length > 0 && onRestoreReturns && (
+              <button
+                type="button"
+                onClick={() => onRestoreReturns(recoverableBaselineReturns)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs shadow-xs transition cursor-pointer"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>
+                  Restore {recoverableBaselineReturns.map((r) => `${r.billNo} (-Rs. ${formatRs(Math.abs(r.grossSales))})`).join(', ')}
+                </span>
+              </button>
+            )}
+            {onOpenImportModal && (
+              <button
+                type="button"
+                onClick={onOpenImportModal}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 hover:bg-amber-100/60 dark:hover:bg-slate-800 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 font-bold text-xs transition cursor-pointer"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>Merge SPAS Excel</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Main Table with Totals from Screenshot 3 */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl shadow-xs overflow-hidden">
@@ -477,7 +608,7 @@ export const ReturnRegisterView: React.FC<ReturnRegisterViewProps> = ({
                 </th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+            <tbody key={returnType} className="divide-y divide-slate-100 dark:divide-slate-800/80">
               {filteredReturns.length === 0 ? (
                 <tr>
                   <td colSpan={9} className="py-12 px-4 text-center">
@@ -513,9 +644,9 @@ export const ReturnRegisterView: React.FC<ReturnRegisterViewProps> = ({
                   </td>
                 </tr>
               ) : (
-                filteredReturns.map((row) => (
+                filteredReturns.map((row, idx) => (
                   <tr
-                    key={row.id}
+                    key={`${row.id}-${idx}`}
                     className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition group"
                   >
                     <td className="py-3 px-3">
@@ -532,17 +663,31 @@ export const ReturnRegisterView: React.FC<ReturnRegisterViewProps> = ({
                       {'customer' in row ? row.customer : row.supplier}
                     </td>
                     <td className="py-3 px-3">
-                      <span
-                        className={`inline-block px-2.5 py-0.5 rounded-md text-[11px] font-bold ${
-                          row.product === 'Diesel' || row.product === 'HSD'
-                            ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
-                            : row.product === 'Petrol' || row.product === 'MS'
-                            ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800'
-                            : 'bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800'
-                        }`}
-                      >
-                        {row.product}
-                      </span>
+                      <div className="flex flex-col items-start gap-0.5">
+                        <span
+                          className={`inline-block px-2.5 py-0.5 rounded-md text-[11px] font-bold ${
+                            row.product === 'Diesel' || row.product === 'HSD'
+                              ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
+                              : row.product === 'Petrol' || row.product === 'MS'
+                              ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800'
+                              : 'bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800'
+                          }`}
+                        >
+                          {row.product}
+                        </span>
+                        {(() => {
+                          const detail =
+                            ('productDetail' in row && row.productDetail) ||
+                            (row.notes && !/^(auto-captured|spas sales return|spas import|excel import|manual)/i.test(row.notes.trim())
+                              ? row.notes.trim()
+                              : '');
+                          return detail && detail.toLowerCase() !== row.product.toLowerCase() ? (
+                            <span className="text-[11px] text-slate-500 dark:text-slate-400 leading-tight max-w-[200px]">
+                              {detail}
+                            </span>
+                          ) : null;
+                        })()}
+                      </div>
                     </td>
                     <td className="py-3 px-3 text-right font-mono font-bold text-rose-600 dark:text-rose-400 tabular-nums">
                       {formatLiters(row.quantityL)}
