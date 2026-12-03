@@ -1,11 +1,14 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { onAuthStateChanged, User } from 'firebase/auth';
 import { Company, SalesRecord, PurchaseRecord } from './types';
 import {
   loadStoredCompanies,
   saveStoredCompanies,
   loadStoredSales,
+  loadPersistedSalesFromDb,
   saveStoredSales,
   loadStoredPurchases,
+  loadPersistedPurchasesFromDb,
   saveStoredPurchases,
   loadActiveStationId,
   saveActiveStationId,
@@ -25,10 +28,28 @@ import {
   fetchLiveNocPortalSync,
   getNocLastSyncTimestamp,
   setNocLastSyncTimestamp,
+  getSpasLastSyncTimestamp,
+  setSpasLastSyncTimestamp,
   NOC_BACKGROUND_SYNC_INTERVAL_MS,
   SalesParseDiagnostics,
 } from './utils/storageAndExport';
-import { doesRecordMatchFiscalYear, getRunningNepaliMonthAdBounds } from './utils/nepalCalendar';
+import {
+  doesRecordMatchFiscalYear,
+  formatRegisterDualDates,
+  getFiscalYearAdBounds,
+  getRunningNepaliMonthAdBounds,
+  mapAdDateToBs,
+  parseFiscalYearStartBsYear,
+} from './utils/nepalCalendar';
+
+function getDefaultSyncDateRange(fy: string): { startAd: string; endAd: string } {
+  const fyBounds = getFiscalYearAdBounds(fy);
+  const monthBounds = getRunningNepaliMonthAdBounds(fy);
+  if (monthBounds.endAd >= fyBounds.startAd && monthBounds.endAd <= fyBounds.adEndFull) {
+    return { startAd: monthBounds.startAd, endAd: monthBounds.endAd };
+  }
+  return { startAd: fyBounds.startAd, endAd: fyBounds.endAd };
+}
 
 import { TopHeader, AppTheme } from './components/TopHeader';
 import { NavBar, ActiveNavTab } from './components/NavBar';
@@ -48,6 +69,20 @@ import { ImportPurchasesModal } from './components/ImportPurchasesModal';
 import { ManualSalesModal } from './components/ManualSalesModal';
 import { ManualPurchaseModal } from './components/ManualPurchaseModal';
 import { NepalCalendarModal } from './components/NepalCalendarModal';
+import { FirebaseSyncModal } from './components/FirebaseSyncModal';
+import {
+  auth,
+  checkQuotaError,
+  QuotaExceededSyncError,
+  signInWithGoogle,
+  signOutFirebase,
+} from './firebase';
+import {
+  checkAndPullFromFirestore,
+  previewCloudSyncPlan,
+  uploadWorkspaceToFirestore,
+  UploadSyncResult,
+} from './utils/firebaseSync';
 
 import { CheckCircle2, Settings, Building2, Plus } from 'lucide-react';
 
@@ -90,6 +125,9 @@ export default function App() {
   });
 
   const [selectedFy, setSelectedFy] = useState<string>(loadActiveFy);
+  const [syncDateRange, setSyncDateRange] = useState<{ startAd: string; endAd: string }>(() =>
+    getDefaultSyncDateRange(loadActiveFy())
+  );
   const [currentTab, setCurrentTab] = useState<ActiveNavTab>('sales');
 
   const [salesRecords, setSalesRecords] = useState<SalesRecord[]>(loadStoredSales);
@@ -138,6 +176,24 @@ export default function App() {
   const [manualSalesDefaultReturn, setManualSalesDefaultReturn] = useState(false);
   const [isManualPurchaseOpen, setIsManualPurchaseOpen] = useState(false);
   const [isGlobalCalendarOpen, setIsGlobalCalendarOpen] = useState(false);
+  const [isCloudSyncOpen, setIsCloudSyncOpen] = useState(false);
+
+  // Firebase Auth & Quota-Safe Sync State
+  const [idbHydrated, setIdbHydrated] = useState(false);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [isCloudSyncing, setIsCloudSyncing] = useState(false);
+  const [autoSyncEnabled, setAutoSyncEnabled] = useState<boolean>(() => {
+    const saved = localStorage.getItem('autovat_firebase_autosync');
+    return saved !== '0';
+  });
+  const [lastUploadResult, setLastUploadResult] = useState<UploadSyncResult | null>(null);
+  const [lastCloudSyncedAt, setLastCloudSyncedAt] = useState<number | null>(null);
+  const [cloudQuotaError, setCloudQuotaError] = useState<{ message: string; isFreeReadUnits: boolean } | null>(null);
+  const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
+  const cloudSyncInFlightRef = useRef(false);
+  const initialCloudCheckedUidRef = useRef<string | null>(null);
+  const [syncTimestampTick, setSyncTimestampTick] = useState(0);
 
   // Station Management Handlers
   const handleSelectCompany = (id: string) => {
@@ -152,7 +208,13 @@ export default function App() {
   const handleSelectFy = (fy: string) => {
     setSelectedFy(fy);
     saveActiveFy(fy);
+    setSyncDateRange(getDefaultSyncDateRange(fy));
     showToast(`Fiscal Year set to ${fy}`);
+  };
+
+  const handleResetSyncDateRange = () => {
+    const bounds = getFiscalYearAdBounds(selectedFy);
+    setSyncDateRange({ startAd: bounds.startAd, endAd: bounds.endAd });
   };
 
   const handleSaveCompany = (station: Company) => {
@@ -185,6 +247,48 @@ export default function App() {
     showToast('Station removed.');
   };
 
+  const mergeStationSalesRecords = useCallback(
+    (
+      allSales: SalesRecord[],
+      incomingValid: SalesRecord[],
+      targetStationId: string,
+      fy: string
+    ): { updated: SalesRecord[]; addedCount: number; skippedCount: number; updatedRefCount: number } => {
+      const getSig = (r: SalesRecord) =>
+        `${(r.billNo || '').trim().toLowerCase()}|${(r.nepaliDate || r.date || '').trim().replace(/[-/]/g, '.')}|${(r.product || '').trim().toLowerCase()}|${r.isCreditNote ? 'cn' : 'si'}|${Math.round(Math.abs(r.taxableAmount) * 100)}`;
+      const getBillTypeKey = (r: SalesRecord) =>
+        `${(r.billNo || '').trim().toLowerCase()}|${r.isCreditNote ? 'cn' : 'si'}`;
+      const existingForTarget = allSales.filter(
+        (s) => s.stationId === targetStationId && doesRecordMatchFiscalYear(s, fy)
+      );
+      const existingSigs = new Set(existingForTarget.map(getSig));
+      const existingBillTypes = new Set(
+        existingForTarget.filter((r) => Boolean((r.billNo || '').trim())).map(getBillTypeKey)
+      );
+      const incomingRefByBill: Record<string, string> = {};
+      incomingValid.forEach((r) => {
+        if ((r.isCreditNote || r.taxableAmount < 0) && r.billNo && r.originalInvoiceRef && r.originalInvoiceRef !== '-') {
+          incomingRefByBill[r.billNo.trim().toUpperCase()] = r.originalInvoiceRef.trim();
+        }
+      });
+      const uniqueNew = incomingValid.filter(
+        (r) =>
+          !existingSigs.has(getSig(r)) &&
+          !((r.billNo || '').trim() && existingBillTypes.has(getBillTypeKey(r)))
+      );
+      const skippedCount = incomingValid.length - uniqueNew.length;
+      const combined = sortSalesRecordsWithReturnChronology([...uniqueNew, ...allSales]);
+      const enriched = enrichSalesReturnOriginalRefs(combined, incomingRefByBill);
+      return {
+        updated: enriched.records,
+        addedCount: uniqueNew.length,
+        skippedCount,
+        updatedRefCount: enriched.updatedCount,
+      };
+    },
+    []
+  );
+
   // Sales Handlers
   const handleAddSalesRecords = (records: SalesRecord[], mode: SalesImportMode = 'append') => {
     const { validRecords, errorMessage } = validateSalesRecordsFiscalYear(records, selectedFy);
@@ -214,37 +318,15 @@ export default function App() {
       updated = [...sortSalesRecordsWithReturnChronology(enrichedIncoming), ...preservedOther];
       showToast(`Replaced ${selectedFy} Sales Register with ${validRecords.length} invoice(s).`);
     } else if (mode === 'merge') {
-      const getSig = (r: SalesRecord) =>
-        `${(r.billNo || '').trim().toLowerCase()}|${(r.nepaliDate || r.date || '').trim().replace(/[-/]/g, '.')}|${(r.product || '').trim().toLowerCase()}|${r.isCreditNote ? 'cn' : 'si'}|${Math.round(Math.abs(r.taxableAmount) * 100)}`;
-      const getBillTypeKey = (r: SalesRecord) =>
-        `${(r.billNo || '').trim().toLowerCase()}|${r.isCreditNote ? 'cn' : 'si'}`;
-      const existingForTarget = fySales.filter((s) => s.stationId === targetStationId);
-      const existingSigs = new Set(existingForTarget.map(getSig));
-      const existingBillTypes = new Set(
-        existingForTarget.filter((r) => Boolean((r.billNo || '').trim())).map(getBillTypeKey)
-      );
-      const incomingRefByBill: Record<string, string> = {};
-      validRecords.forEach((r) => {
-        if ((r.isCreditNote || r.taxableAmount < 0) && r.billNo && r.originalInvoiceRef && r.originalInvoiceRef !== '-') {
-          incomingRefByBill[r.billNo.trim().toUpperCase()] = r.originalInvoiceRef.trim();
-        }
-      });
-      const uniqueNew = validRecords.filter(
-        (r) =>
-          !existingSigs.has(getSig(r)) &&
-          !((r.billNo || '').trim() && existingBillTypes.has(getBillTypeKey(r)))
-      );
-      const skipped = validRecords.length - uniqueNew.length;
-      const combined = sortSalesRecordsWithReturnChronology([...uniqueNew, ...salesRecords]);
-      const enriched = enrichSalesReturnOriginalRefs(combined, incomingRefByBill);
-      updated = enriched.records;
-      if (uniqueNew.length === 0 && enriched.updatedCount > 0) {
-        showToast(`Backfilled ${enriched.updatedCount} Original Invoice Ref(s) onto existing returns.`);
+      const merged = mergeStationSalesRecords(salesRecords, validRecords, targetStationId, selectedFy);
+      updated = merged.updated;
+      if (merged.addedCount === 0 && merged.updatedRefCount > 0) {
+        showToast(`Backfilled ${merged.updatedRefCount} Original Invoice Ref(s) onto existing returns.`);
       } else {
         showToast(
-          skipped > 0
-            ? `Added ${uniqueNew.length} new voucher(s); skipped ${skipped} duplicate(s)${enriched.updatedCount > 0 ? ` & updated ${enriched.updatedCount} ref(s)` : ''}.`
-            : `Added ${uniqueNew.length} new sales invoice(s) in Sales Register.`
+          merged.skippedCount > 0
+            ? `Added ${merged.addedCount} new voucher(s); skipped ${merged.skippedCount} duplicate(s)${merged.updatedRefCount > 0 ? ` & updated ${merged.updatedRefCount} ref(s)` : ''}.`
+            : `Added ${merged.addedCount} new sales invoice(s) in Sales Register.`
         );
       }
     } else {
@@ -252,12 +334,24 @@ export default function App() {
       updated = enrichSalesReturnOriginalRefs(combined).records;
       showToast(`Recorded ${validRecords.length} sales invoice(s) in Sales Register.`);
     }
+    salesMutatedRef.current = true;
+    salesRecordsRef.current = updated;
     setSalesRecords(updated);
     saveStoredSales(updated);
+    if (
+      targetStationId &&
+      (mode === 'merge' || mode === 'replace') &&
+      validRecords.some((r) => (r.notes || '').toLowerCase().includes('spas'))
+    ) {
+      setSpasLastSyncTimestamp(targetStationId, selectedFy, Date.now());
+      setSyncTimestampTick((t) => t + 1);
+    }
   };
 
   const handleDeleteSalesRecord = (id: string) => {
-    const updated = salesRecords.filter((s) => s.id !== id);
+    const updated = salesRecordsRef.current.filter((s) => s.id !== id);
+    salesMutatedRef.current = true;
+    salesRecordsRef.current = updated;
     setSalesRecords(updated);
     saveStoredSales(updated);
     showToast('Deleted invoice from Sales Register.');
@@ -268,6 +362,8 @@ export default function App() {
     const updated = salesRecords.filter(
       (s) => s.stationId !== activeCompany.id || !doesRecordMatchFiscalYear(s, selectedFy)
     );
+    salesMutatedRef.current = true;
+    salesRecordsRef.current = updated;
     setSalesRecords(updated);
     saveStoredSales(updated);
     showToast(`Cleared ${selectedFy} Sales Register for ${activeCompany.name}.`);
@@ -280,14 +376,17 @@ export default function App() {
   ) => {
     if (options?.replaceSynced && activeCompany.id) {
       const { merged, addedCount, replacedSyncedCount } = reconcileLiveNocPurchaseRecords(
-        purchaseRecords,
+        purchaseRecordsRef.current,
         records,
         activeCompany.id,
         selectedFy
       );
+      purchasesMutatedRef.current = true;
+      purchaseRecordsRef.current = merged;
       setPurchaseRecords(merged);
       saveStoredPurchases(merged);
       setNocLastSyncTimestamp(activeCompany.id, selectedFy);
+      setSyncTimestampTick((t) => t + 1);
       showToast(
         replacedSyncedCount > 0
           ? `Reconciled ${addedCount} verified NOC purchase(s) (replaced ${replacedSyncedCount} previously synced record(s)).`
@@ -296,10 +395,16 @@ export default function App() {
       return;
     }
 
-    const { merged, added, skipped } = mergeUniquePurchaseRecords(purchaseRecords, records);
+    const { merged, added, skipped } = mergeUniquePurchaseRecords(purchaseRecordsRef.current, records);
     if (added.length > 0) {
+      purchasesMutatedRef.current = true;
+      purchaseRecordsRef.current = merged;
       setPurchaseRecords(merged);
       saveStoredPurchases(merged);
+    }
+    if (activeCompany.id && records.some((r) => r.source === 'portal_sync')) {
+      setNocLastSyncTimestamp(activeCompany.id, selectedFy);
+      setSyncTimestampTick((t) => t + 1);
     }
     showToast(
       skipped.length > 0
@@ -311,7 +416,9 @@ export default function App() {
   };
 
   const handleDeletePurchaseRecord = (id: string) => {
-    const updated = purchaseRecords.filter((p) => p.id !== id);
+    const updated = purchaseRecordsRef.current.filter((p) => p.id !== id);
+    purchasesMutatedRef.current = true;
+    purchaseRecordsRef.current = updated;
     setPurchaseRecords(updated);
     saveStoredPurchases(updated);
     showToast('Deleted chalan from Purchase Register.');
@@ -319,25 +426,34 @@ export default function App() {
 
   const handleClearPurchasesForStation = () => {
     if (!activeCompany.id) return;
-    const updated = purchaseRecords.filter(
+    const updated = purchaseRecordsRef.current.filter(
       (p) => p.stationId !== activeCompany.id || !doesRecordMatchFiscalYear(p, selectedFy)
     );
+    purchasesMutatedRef.current = true;
+    purchaseRecordsRef.current = updated;
     setPurchaseRecords(updated);
     saveStoredPurchases(updated);
     showToast(`Cleared ${selectedFy} Purchase Register for ${activeCompany.name}.`);
   };
 
   const handleResetData = () => {
+    salesMutatedRef.current = true;
+    purchasesMutatedRef.current = true;
     clearAllApplicationData();
     setCompanies([]);
+    salesRecordsRef.current = [];
+    purchaseRecordsRef.current = [];
     setSalesRecords([]);
     setPurchaseRecords([]);
     setActiveCompanyId('');
+    setSyncTimestampTick((t) => t + 1);
     showToast('All registers reset. You can now add your petrol pump and import real data.');
   };
 
   const handlePullRemoteData = () => {
     const { companies: remoteCompanies, sales: remoteSales } = pullRemotePumpVatStockData();
+    salesMutatedRef.current = true;
+    salesRecordsRef.current = remoteSales;
     setCompanies(remoteCompanies);
     setSalesRecords(remoteSales);
     setActiveCompanyId('co-1');
@@ -350,6 +466,7 @@ export default function App() {
   const purchaseRecordsRef = useRef(purchaseRecords);
   const activeCompanyRef = useRef(activeCompany);
   const selectedFyRef = useRef(selectedFy);
+  const syncDateRangeRef = useRef(syncDateRange);
   const nocBgSyncInFlightRef = useRef(false);
   const processedCaptureIdsRef = useRef<Set<string>>(new Set());
   const spasSyncAckedRef = useRef(false);
@@ -357,12 +474,364 @@ export default function App() {
   const spasSyncTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const spasSyncMaxTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const spasSyncTriggeredAtRef = useRef<number>(0);
+  const spasSyncTargetCompanyIdRef = useRef<string>('');
+  const salesMutatedRef = useRef(false);
+  const purchasesMutatedRef = useRef(false);
 
   companiesRef.current = companies;
   salesRecordsRef.current = salesRecords;
   purchaseRecordsRef.current = purchaseRecords;
   activeCompanyRef.current = activeCompany;
   selectedFyRef.current = selectedFy;
+  syncDateRangeRef.current = syncDateRange;
+
+  // Hydrate full sales & purchase datasets from IndexedDB (survives >5MB localStorage limit)
+  useEffect(() => {
+    let active = true;
+    Promise.all([loadPersistedSalesFromDb(), loadPersistedPurchasesFromDb()]).then(
+      ([dbSales, dbPurchases]) => {
+        if (!active) return;
+
+        if (dbSales && dbSales.length > 0) {
+          if (!salesMutatedRef.current) {
+            salesRecordsRef.current = dbSales;
+            setSalesRecords(dbSales);
+          } else {
+            const getSig = (r: SalesRecord) =>
+              `${(r.stationId || '').trim()}|${(r.billNo || '').trim().toLowerCase()}|${(r.nepaliDate || r.date || '').trim().replace(/[-/]/g, '.')}|${(r.product || '').trim().toLowerCase()}|${r.isCreditNote ? 'cn' : 'si'}|${Math.round(Math.abs(r.taxableAmount) * 100)}`;
+            const seen = new Set(dbSales.map(getSig));
+            const extra = salesRecordsRef.current.filter((r) => !seen.has(getSig(r)));
+            const combined = sortSalesRecordsWithReturnChronology([...extra, ...dbSales]);
+            salesRecordsRef.current = combined;
+            setSalesRecords(combined);
+            saveStoredSales(combined);
+          }
+        } else if (salesRecordsRef.current.length > 0) {
+          saveStoredSales(salesRecordsRef.current);
+        }
+
+        if (dbPurchases && dbPurchases.length > 0) {
+          if (!purchasesMutatedRef.current) {
+            purchaseRecordsRef.current = dbPurchases;
+            setPurchaseRecords(dbPurchases);
+          } else {
+            const { merged } = mergeUniquePurchaseRecords(dbPurchases, purchaseRecordsRef.current);
+            purchaseRecordsRef.current = merged;
+            setPurchaseRecords(merged);
+            saveStoredPurchases(merged);
+          }
+        } else if (purchaseRecordsRef.current.length > 0) {
+          saveStoredPurchases(purchaseRecordsRef.current);
+        }
+
+        setIdbHydrated(true);
+      }
+    );
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Firebase Auth listener
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (user) => {
+      setFirebaseUser(user);
+      setAuthReady(true);
+      if (!user) {
+        initialCloudCheckedUidRef.current = null;
+        setCloudSyncError(null);
+      }
+    });
+    return () => unsub();
+  }, []);
+
+  const handleCloudError = useCallback(
+    (err: unknown) => {
+      if (err instanceof QuotaExceededSyncError) {
+        setCloudQuotaError({ message: err.message, isFreeReadUnits: err.isFreeReadUnits });
+        setCloudSyncError(err.message);
+        showToast('Firestore daily free quota reached — cloud sync paused; local storage stays active.');
+        return;
+      }
+      const quota = checkQuotaError(err);
+      if (quota.isQuota) {
+        setCloudQuotaError({ message: quota.message, isFreeReadUnits: quota.isFreeReadUnits });
+        setCloudSyncError(quota.message);
+        showToast('Firestore daily free quota reached — cloud sync paused; local storage stays active.');
+        return;
+      }
+      const msg = err instanceof Error ? err.message : String(err || 'Cloud sync error');
+      setCloudSyncError(msg);
+      showToast('Firebase sync encountered an error — open Firebase Backup for details.');
+    },
+    [showToast]
+  );
+
+  const mergeRemoteWorkspaceLocally = useCallback(
+    (remoteCompanies: Company[], remoteSales: SalesRecord[], remotePurchases: PurchaseRecord[]) => {
+      if (remoteCompanies.length > 0) {
+        const mergedCompMap = new Map<string, Company>();
+        companiesRef.current.forEach((c) => mergedCompMap.set(c.id, c));
+        remoteCompanies.forEach((rc) => {
+          if (!mergedCompMap.has(rc.id)) {
+            mergedCompMap.set(rc.id, rc);
+          } else {
+            mergedCompMap.set(rc.id, { ...mergedCompMap.get(rc.id)!, ...rc });
+          }
+        });
+        const mergedCompanies = Array.from(mergedCompMap.values());
+        companiesRef.current = mergedCompanies;
+        setCompanies(mergedCompanies);
+        saveStoredCompanies(mergedCompanies);
+        if (!activeCompanyRef.current.id && mergedCompanies[0]?.id) {
+          setActiveCompanyId(mergedCompanies[0].id);
+          saveActiveStationId(mergedCompanies[0].id);
+        }
+      }
+
+      if (remoteSales.length > 0) {
+        const getSig = (r: SalesRecord) =>
+          `${(r.stationId || '').trim()}|${(r.billNo || '').trim().toLowerCase()}|${(r.nepaliDate || r.date || '').trim().replace(/[-/]/g, '.')}|${(r.product || '').trim().toLowerCase()}|${r.isCreditNote ? 'cn' : 'si'}|${Math.round(Math.abs(r.taxableAmount) * 100)}`;
+        const seen = new Set(salesRecordsRef.current.map(getSig));
+        const newFromCloud = remoteSales.filter((r) => !seen.has(getSig(r)));
+        if (newFromCloud.length > 0) {
+          const combined = sortSalesRecordsWithReturnChronology([...salesRecordsRef.current, ...newFromCloud]);
+          const enriched = enrichSalesReturnOriginalRefs(combined).records;
+          salesRecordsRef.current = enriched;
+          setSalesRecords(enriched);
+          saveStoredSales(enriched);
+        }
+      }
+
+      if (remotePurchases.length > 0) {
+        const { merged, added } = mergeUniquePurchaseRecords(purchaseRecordsRef.current, remotePurchases);
+        if (added.length > 0) {
+          purchaseRecordsRef.current = merged;
+          setPurchaseRecords(merged);
+          saveStoredPurchases(merged);
+        }
+      }
+    },
+    []
+  );
+
+  const handleUploadToFirebase = useCallback(
+    async (forceFull = false, silent = false) => {
+      if (!firebaseUser || cloudSyncInFlightRef.current) return;
+      if (cloudQuotaError && !forceFull) return;
+
+      cloudSyncInFlightRef.current = true;
+      setIsCloudSyncing(true);
+      setCloudSyncError(null);
+      if (forceFull) setCloudQuotaError(null);
+
+      try {
+        const result = await uploadWorkspaceToFirestore({
+          user: firebaseUser,
+          companies: companiesRef.current,
+          sales: salesRecordsRef.current,
+          purchases: purchaseRecordsRef.current,
+          activeStationId: activeCompanyRef.current.id || '',
+          activeFy: selectedFyRef.current,
+          forceFull,
+        });
+        setLastUploadResult(result);
+        setLastCloudSyncedAt(Date.now());
+        if (!silent || result.uploadedChunks > 0 || result.uploadedStations > 0) {
+          if (result.uploadedChunks === 0 && result.uploadedStations === 0 && result.deletedChunks === 0) {
+            if (!silent) showToast('Firebase database is already up to date (0 writes used).');
+          } else {
+            showToast(
+              `Synced ${result.uploadedChunks} chunk(s) & ${result.uploadedStations} pump(s) to Firebase (${result.skippedUnchangedChunks} unchanged skipped).`
+            );
+          }
+        }
+      } catch (err) {
+        handleCloudError(err);
+      } finally {
+        cloudSyncInFlightRef.current = false;
+        setIsCloudSyncing(false);
+      }
+    },
+    [firebaseUser, cloudQuotaError, handleCloudError, showToast]
+  );
+
+  const handlePullFromFirebase = useCallback(
+    async (forcePull = true) => {
+      if (!firebaseUser || cloudSyncInFlightRef.current) return;
+      cloudSyncInFlightRef.current = true;
+      setIsCloudSyncing(true);
+      setCloudSyncError(null);
+
+      try {
+        const res = await checkAndPullFromFirestore({
+          user: firebaseUser,
+          localCompanies: companiesRef.current,
+          localSales: salesRecordsRef.current,
+          localPurchases: purchaseRecordsRef.current,
+          forcePull,
+        });
+        setLastCloudSyncedAt(Date.now());
+        if (res.status === 'no_remote_backup') {
+          showToast('No cloud backup found yet — click Upload to store your local database in Firebase.');
+        } else if (res.status === 'up_to_date') {
+          showToast('Local data already matches Firebase cloud backup (1 manifest read used).');
+        } else {
+          mergeRemoteWorkspaceLocally(res.companies || [], res.sales || [], res.purchases || []);
+          showToast(
+            `Merged Firebase backup (${(res.sales || []).length} sales, ${(res.purchases || []).length} purchases, ${res.readsUsed} read(s)).`
+          );
+        }
+      } catch (err) {
+        handleCloudError(err);
+      } finally {
+        cloudSyncInFlightRef.current = false;
+        setIsCloudSyncing(false);
+      }
+    },
+    [firebaseUser, handleCloudError, mergeRemoteWorkspaceLocally, showToast]
+  );
+
+  // Initial quota-safe check/seed once both Firebase Auth and local IndexedDB are ready
+  useEffect(() => {
+    if (!authReady || !idbHydrated || !firebaseUser) return;
+    if (initialCloudCheckedUidRef.current === firebaseUser.uid) return;
+    if (cloudQuotaError || cloudSyncInFlightRef.current) return;
+
+    initialCloudCheckedUidRef.current = firebaseUser.uid;
+    let cancelled = false;
+
+    const runInitialCloudCheck = async () => {
+      cloudSyncInFlightRef.current = true;
+      setIsCloudSyncing(true);
+      try {
+        const res = await checkAndPullFromFirestore({
+          user: firebaseUser,
+          localCompanies: companiesRef.current,
+          localSales: salesRecordsRef.current,
+          localPurchases: purchaseRecordsRef.current,
+          forcePull: false,
+        });
+        if (cancelled) return;
+        setLastCloudSyncedAt(Date.now());
+
+        if (res.status === 'no_remote_backup') {
+          // Seed initial Firebase database from local data once on first sign-in
+          const uploadRes = await uploadWorkspaceToFirestore({
+            user: firebaseUser,
+            companies: companiesRef.current,
+            sales: salesRecordsRef.current,
+            purchases: purchaseRecordsRef.current,
+            activeStationId: activeCompanyRef.current.id || '',
+            activeFy: selectedFyRef.current,
+            forceFull: false,
+          });
+          if (!cancelled) {
+            setLastUploadResult(uploadRes);
+            showToast(
+              `Uploaded initial database to Firebase (${uploadRes.totalChunks} quota-safe chunk(s)).`
+            );
+          }
+        } else if (res.status === 'pulled') {
+          mergeRemoteWorkspaceLocally(res.companies || [], res.sales || [], res.purchases || []);
+        }
+      } catch (err) {
+        if (!cancelled) handleCloudError(err);
+      } finally {
+        cloudSyncInFlightRef.current = false;
+        if (!cancelled) setIsCloudSyncing(false);
+      }
+    };
+
+    void runInitialCloudCheck();
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, idbHydrated, firebaseUser, cloudQuotaError, handleCloudError, mergeRemoteWorkspaceLocally, showToast]);
+
+  const cloudPlanSummary = useMemo(
+    () => previewCloudSyncPlan(firebaseUser?.uid, companies, salesRecords, purchaseRecords),
+    [firebaseUser?.uid, companies, salesRecords, purchaseRecords]
+  );
+
+  // Debounced background delta-upload (writes ONLY modified chunks, 0 writes if unchanged)
+  useEffect(() => {
+    if (!authReady || !idbHydrated || !firebaseUser || !autoSyncEnabled || cloudQuotaError) return;
+    if (initialCloudCheckedUidRef.current !== firebaseUser.uid) return;
+    if (cloudPlanSummary.estimatedDirtyWrites === 0) return;
+
+    const timer = setTimeout(() => {
+      void handleUploadToFirebase(false, true);
+    }, 5000);
+
+    return () => clearTimeout(timer);
+  }, [
+    authReady,
+    idbHydrated,
+    firebaseUser,
+    autoSyncEnabled,
+    cloudQuotaError,
+    cloudPlanSummary.estimatedDirtyWrites,
+    cloudPlanSummary.globalHash,
+    handleUploadToFirebase,
+  ]);
+
+  const handleFirebaseSignIn = async () => {
+    try {
+      setCloudSyncError(null);
+      await signInWithGoogle();
+      showToast('Signed in with Google. Checking Firebase database...');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setCloudSyncError(msg);
+      showToast('Google Sign-In was cancelled or failed.');
+    }
+  };
+
+  const handleFirebaseSignOut = async () => {
+    try {
+      await signOutFirebase();
+      setLastUploadResult(null);
+      setCloudSyncError(null);
+      showToast('Signed out from Firebase.');
+    } catch (err) {
+      handleCloudError(err);
+    }
+  };
+
+  const buildSpasSyncConfig = useCallback(
+    (range: { startAd: string; endAd: string }, fy: string) => {
+      const fyBounds = getFiscalYearAdBounds(fy);
+      const startAd = range.startAd || fyBounds.startAd;
+      const rawEnd = range.endAd || fyBounds.endAd;
+      const endAd = rawEnd >= startAd ? rawEnd : startAd;
+      const startBs = mapAdDateToBs(startAd);
+      const endBs = mapAdDateToBs(endAd);
+      const startBsYear = parseFiscalYearStartBsYear(fy) || 2083;
+      const isFullFySync =
+        startAd <= fyBounds.startAd && (endAd >= fyBounds.endAd || endAd >= fyBounds.adEndFull);
+      const nextSuffix = String((startBsYear + 1) % 1000).padStart(3, '0');
+      const monthName = isFullFySync
+        ? `Full FY ${startBsYear}-${nextSuffix}`
+        : startBs.bsMonthFormatted === endBs.bsMonthFormatted
+        ? startBs.monthName
+        : `${startBs.bsDate} → ${endBs.bsDate}`;
+
+      return {
+        fiscalYear: fy,
+        startBsYear,
+        startAd,
+        endAd,
+        adEndFull: endAd,
+        bsStart: startBs.bsDate,
+        bsEnd: endBs.bsDate,
+        monthName,
+        isFullFySync,
+      };
+    },
+    []
+  );
 
   const handleSpasCapturedPayload = useCallback((rawPayload: any) => {
     if (!rawPayload || typeof rawPayload !== 'object') return;
@@ -470,6 +939,27 @@ export default function App() {
       ).records;
     }
 
+    const isFromSyncButton =
+      spasSyncTriggeredAtRef.current > 0 && Date.now() - spasSyncTriggeredAtRef.current < 180000;
+    const expectedCompanyId = isFromSyncButton ? spasSyncTargetCompanyIdRef.current : '';
+    spasSyncTriggeredAtRef.current = 0;
+    spasSyncTargetCompanyIdRef.current = '';
+
+    if (expectedCompanyId && matchedCompany.id !== expectedCompanyId) {
+      const expectedComp = currentCompanies.find((c) => c.id === expectedCompanyId);
+      setCurrentTab('sales');
+      setPendingSpasReview({
+        fileName,
+        sourceUrl,
+        matchedCompanyId: expectedCompanyId,
+        records: [],
+        error: `Blocked "${fileName}": you clicked Sync SPAS for ${expectedComp?.name || 'the selected pump'}, but this file belongs to ${matchedCompany.name}. Make sure SPAS logs into ${expectedComp?.name || 'the selected pump'} and update/reload Extension v2.2.9 in Settings.`,
+      });
+      setIsImportSalesOpen(true);
+      showToast(`Wrong station captured (${matchedCompany.name} instead of ${expectedComp?.name || 'selected pump'}).`);
+      return;
+    }
+
     setActiveCompanyId(matchedCompany.id);
     saveActiveStationId(matchedCompany.id);
     setCurrentTab('sales');
@@ -490,7 +980,6 @@ export default function App() {
 
     const fyValidation = validateSalesRecordsFiscalYear(parsedRecords, fy);
     if (fyValidation.validRecords.length === 0) {
-      spasSyncTriggeredAtRef.current = 0;
       setPendingSpasReview({
         fileName,
         sourceUrl,
@@ -504,53 +993,70 @@ export default function App() {
       return;
     }
 
-    const isFromSyncButton =
-      spasSyncTriggeredAtRef.current > 0 && Date.now() - spasSyncTriggeredAtRef.current < 180000;
-    spasSyncTriggeredAtRef.current = 0;
-
     let finalRecords = fyValidation.validRecords;
     let reviewWarning = fyValidation.errorMessage;
     if (isFromSyncButton) {
-      const monthBounds = getRunningNepaliMonthAdBounds(fy);
-      const monthOnlyRecords = fyValidation.validRecords.filter((r) => {
-        const bsClean = (r.nepaliDate || '').trim().replace(/[/-]/g, '.');
-        if (/^20\d{2}\.\d{2}\.\d{2}/.test(bsClean)) {
-          return bsClean >= monthBounds.bsStart;
+      const syncBounds = buildSpasSyncConfig(syncDateRangeRef.current, fy);
+      const inRangeRecords = fyValidation.validRecords.filter((r) => {
+        const dual = formatRegisterDualDates(r.nepaliDate, r.date);
+        if (dual.ad) {
+          return dual.ad >= syncBounds.startAd && dual.ad <= syncBounds.endAd;
         }
-        return r.date ? r.date >= monthBounds.startAd : false;
+        if (dual.bs) {
+          return dual.bs >= syncBounds.bsStart && dual.bs <= syncBounds.bsEnd;
+        }
+        return true;
       });
-      if (monthOnlyRecords.length === 0) {
+      if (inRangeRecords.length === 0) {
         setPendingSpasReview({
           fileName,
           sourceUrl,
           matchedCompanyId: matchedCompany.id,
           records: [],
           diagnostics: parseDiagnostics,
-          error: `No vouchers found for the running Nepali month (${monthBounds.monthName}: ${monthBounds.bsStart} → ${monthBounds.bsEnd}) inside "${fileName}".`,
+          error: `No vouchers found for the selected date range (${syncBounds.bsStart} → ${syncBounds.bsEnd} / ${syncBounds.startAd} → ${syncBounds.endAd}) inside "${fileName}".`,
         });
         setIsImportSalesOpen(true);
-        showToast(`No ${monthBounds.monthName} vouchers found in ${fileName}.`);
+        showToast(`No vouchers found in ${fileName} for ${syncBounds.startAd} → ${syncBounds.endAd}.`);
         return;
       }
-      if (monthOnlyRecords.length < fyValidation.validRecords.length) {
-        const skippedEarlier = fyValidation.validRecords.length - monthOnlyRecords.length;
-        const monthMsg = `Scoped to running Nepali month (${monthBounds.monthName}: ${monthBounds.bsStart} → ${monthBounds.bsEnd}); skipped ${skippedEarlier} earlier-month row(s).`;
-        reviewWarning = reviewWarning ? `${reviewWarning} ${monthMsg}` : monthMsg;
+      if (inRangeRecords.length < fyValidation.validRecords.length) {
+        const skippedOutOfRange = fyValidation.validRecords.length - inRangeRecords.length;
+        const rangeMsg = `Scoped to selected range (${syncBounds.bsStart} → ${syncBounds.bsEnd}); skipped ${skippedOutOfRange} out-of-range row(s).`;
+        reviewWarning = reviewWarning ? `${reviewWarning} ${rangeMsg}` : rangeMsg;
       }
-      finalRecords = monthOnlyRecords;
+      finalRecords = inRangeRecords;
     }
 
-    setPendingSpasReview({
-      fileName,
-      sourceUrl,
-      matchedCompanyId: matchedCompany.id,
-      records: finalRecords,
-      diagnostics: parseDiagnostics,
-      warning: reviewWarning,
-    });
-    setIsImportSalesOpen(true);
-    showToast(`Captured ${fileName} for ${matchedCompany.name} — review and confirm to load.`);
-  }, []);
+    const merged = mergeStationSalesRecords(
+      salesRecordsRef.current,
+      finalRecords,
+      matchedCompany.id,
+      fy
+    );
+    salesMutatedRef.current = true;
+    salesRecordsRef.current = merged.updated;
+    setSalesRecords(merged.updated);
+    saveStoredSales(merged.updated);
+    setSpasLastSyncTimestamp(matchedCompany.id, fy, Date.now());
+    setSyncTimestampTick((t) => t + 1);
+    setPendingSpasReview(null);
+    setIsImportSalesOpen(false);
+
+    if (merged.addedCount > 0) {
+      showToast(
+        `Auto-uploaded ${merged.addedCount} new voucher(s) into ${matchedCompany.name}${merged.skippedCount > 0 ? ` (${merged.skippedCount} already in register)` : ''}.`
+      );
+    } else if (merged.updatedRefCount > 0) {
+      showToast(
+        `Synced ${matchedCompany.name}: backfilled ${merged.updatedRefCount} Original Invoice Ref(s).`
+      );
+    } else {
+      showToast(
+        `Synced ${matchedCompany.name}: all ${finalRecords.length} voucher(s) are already up to date.`
+      );
+    }
+  }, [buildSpasSyncConfig, mergeStationSalesRecords, showToast]);
 
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
@@ -566,9 +1072,10 @@ export default function App() {
           clearTimeout(spasSyncTimeoutRef.current);
           spasSyncTimeoutRef.current = null;
         }
-        const monthBounds = getRunningNepaliMonthAdBounds(selectedFyRef.current);
+        const fy = selectedFyRef.current;
+        const syncBounds = buildSpasSyncConfig(syncDateRangeRef.current, fy);
         showToast(
-          `Opening SPAS (${monthBounds.monthName}: ${monthBounds.bsStart} → ${monthBounds.bsEnd}) & auto-downloading Itemwise Register...`
+          `Opening SPAS (${syncBounds.bsStart} → ${syncBounds.bsEnd} / ${syncBounds.startAd} → ${syncBounds.endAd}) & auto-downloading Itemwise Register...`
         );
         return;
       }
@@ -576,6 +1083,7 @@ export default function App() {
         spasSyncAckedRef.current = false;
         setIsSyncingSpas(false);
         spasSyncTriggeredAtRef.current = 0;
+        spasSyncTargetCompanyIdRef.current = '';
         if (spasSyncTimeoutRef.current) {
           clearTimeout(spasSyncTimeoutRef.current);
           spasSyncTimeoutRef.current = null;
@@ -628,12 +1136,24 @@ export default function App() {
     window.addEventListener('autovat-spas-download', onCustomEvent);
     window.addEventListener('spas-download-captured', onCustomEvent);
 
-    // Notify Chrome extension bridge that this tab is ready and share running Nepali month bounds
-    const bounds = getRunningNepaliMonthAdBounds(selectedFyRef.current);
-    window.postMessage({ type: 'AUTOVAT_FY_CONFIG', config: bounds }, '*');
+    // Notify Chrome extension bridge that this tab is ready and share sync date bounds + credentials
+    const getActiveSyncBounds = () => buildSpasSyncConfig(syncDateRangeRef.current, selectedFyRef.current);
+    const buildCredentialsPayload = () => ({
+      activeCompanyId: activeCompanyRef.current.id,
+      stations: companies.map((c) => ({
+        companyId: c.id,
+        companyName: c.name,
+        targetUrl: c.softwareHostUrl || '',
+        username: c.softwareUsername || '',
+        password: c.softwarePassword || '',
+      })),
+    });
+    window.postMessage({ type: 'AUTOVAT_FY_CONFIG', config: getActiveSyncBounds() }, '*');
+    window.postMessage({ type: 'AUTOVAT_SAVE_CREDENTIALS', payload: buildCredentialsPayload() }, '*');
     window.postMessage({ type: 'AUTOVAT_APP_READY' }, '*');
     const readyTimer = setTimeout(() => {
-      window.postMessage({ type: 'AUTOVAT_FY_CONFIG', config: getRunningNepaliMonthAdBounds(selectedFyRef.current) }, '*');
+      window.postMessage({ type: 'AUTOVAT_FY_CONFIG', config: getActiveSyncBounds() }, '*');
+      window.postMessage({ type: 'AUTOVAT_SAVE_CREDENTIALS', payload: buildCredentialsPayload() }, '*');
       window.postMessage({ type: 'AUTOVAT_APP_READY' }, '*');
     }, 1000);
 
@@ -647,13 +1167,33 @@ export default function App() {
       window.removeEventListener('spas-download-captured', onCustomEvent);
       if (bc) bc.close();
     };
-  }, [handleSpasCapturedPayload, showToast]);
+  }, [handleSpasCapturedPayload, showToast, buildSpasSyncConfig]);
 
-  // Keep Chrome extension synced with running Nepali month whenever Fiscal Year changes
+  // Keep Chrome extension synced with selected date bounds whenever Fiscal Year or Date Range changes
   useEffect(() => {
-    const bounds = getRunningNepaliMonthAdBounds(selectedFy);
+    const bounds = buildSpasSyncConfig(syncDateRange, selectedFy);
     window.postMessage({ type: 'AUTOVAT_FY_CONFIG', config: bounds }, '*');
-  }, [selectedFy]);
+  }, [selectedFy, syncDateRange, buildSpasSyncConfig]);
+
+  // Keep Chrome extension synced with SPAS login credentials whenever stations or active station change
+  useEffect(() => {
+    window.postMessage(
+      {
+        type: 'AUTOVAT_SAVE_CREDENTIALS',
+        payload: {
+          activeCompanyId,
+          stations: companies.map((c) => ({
+            companyId: c.id,
+            companyName: c.name,
+            targetUrl: c.softwareHostUrl || '',
+            username: c.softwareUsername || '',
+            password: c.softwarePassword || '',
+          })),
+        },
+      },
+      '*'
+    );
+  }, [companies, activeCompanyId]);
 
   // Hourly background NOC Portal sync (runs at most once per hour per station/FY, or whenever user requests manually)
   useEffect(() => {
@@ -702,6 +1242,7 @@ export default function App() {
         );
         const netDelta = preview.addedCount - preview.replacedSyncedCount;
 
+        purchasesMutatedRef.current = true;
         setPurchaseRecords((prev) => {
           const { merged } = reconcileLiveNocPurchaseRecords(
             prev,
@@ -709,11 +1250,13 @@ export default function App() {
             comp.id,
             fy
           );
+          purchaseRecordsRef.current = merged;
           saveStoredPurchases(merged);
           return merged;
         });
 
         setNocLastSyncTimestamp(comp.id, fy, Date.now());
+        setSyncTimestampTick((t) => t + 1);
 
         if (netDelta > 0) {
           showToast(`Hourly NOC sync updated ${result.records.length} purchase invoice(s) (+${netDelta} new).`);
@@ -750,12 +1293,13 @@ export default function App() {
     }
     spasSyncAckedRef.current = false;
     spasSyncTriggeredAtRef.current = Date.now();
+    spasSyncTargetCompanyIdRef.current = activeCompany.id;
     if (spasSyncTimeoutRef.current) clearTimeout(spasSyncTimeoutRef.current);
     if (spasSyncMaxTimerRef.current) clearTimeout(spasSyncMaxTimerRef.current);
 
-    const monthBounds = getRunningNepaliMonthAdBounds(selectedFy);
+    const syncBounds = buildSpasSyncConfig(syncDateRangeRef.current, selectedFy);
     setIsSyncingSpas(true);
-    showToast(`Starting SPAS sync (${monthBounds.monthName}: ${monthBounds.bsStart} → ${monthBounds.bsEnd})...`);
+    showToast(`Starting SPAS sync (${syncBounds.bsStart} → ${syncBounds.bsEnd} / ${syncBounds.startAd} → ${syncBounds.endAd})...`);
 
     window.postMessage(
       {
@@ -766,7 +1310,7 @@ export default function App() {
           password: activeCompany.softwarePassword || '',
           companyId: activeCompany.id,
           companyName: activeCompany.name,
-          fyConfig: monthBounds,
+          fyConfig: syncBounds,
         },
       },
       '*'
@@ -776,10 +1320,11 @@ export default function App() {
       if (!spasSyncAckedRef.current) {
         setIsSyncingSpas(false);
         spasSyncTriggeredAtRef.current = 0;
+        spasSyncTargetCompanyIdRef.current = '';
         showToast(
           extensionInstalledRef.current
             ? 'Extension was reloaded — press F5 to refresh this AutoVAT page once, then click Sync SPAS.'
-            : 'SPAS extension not detected on this tab. Open Settings to install/reload Extension v2.2.5, then refresh this page (F5).'
+            : 'SPAS extension not detected on this tab. Open Settings to install/reload Extension v2.2.9, then refresh this page (F5).'
         );
       }
     }, 4000);
@@ -845,6 +1390,11 @@ export default function App() {
         selectedFy={selectedFy}
         onSelectFy={handleSelectFy}
         onOpenSettings={() => setIsSettingsOpen(true)}
+        firebaseEmail={firebaseUser?.email || null}
+        isCloudSyncing={isCloudSyncing}
+        isCloudQuotaPaused={Boolean(cloudQuotaError)}
+        pendingCloudWrites={cloudPlanSummary.estimatedDirtyWrites}
+        onOpenCloudSync={() => setIsCloudSyncOpen(true)}
       />
 
       {/* Sub-bar / Workspace container */}
@@ -887,6 +1437,9 @@ export default function App() {
             company={activeCompany}
             records={currentSales}
             fiscalYear={selectedFy}
+            dateRange={syncDateRange}
+            onDateRangeChange={setSyncDateRange}
+            onResetDateRange={handleResetSyncDateRange}
             onOpenManualEntry={() => {
               setManualSalesDefaultReturn(false);
               setIsManualSalesOpen(true);
@@ -894,6 +1447,7 @@ export default function App() {
             onOpenImportModal={() => setIsImportSalesOpen(true)}
             onSyncSpasItemwise={handleSyncSpasItemwise}
             isSyncingSpas={isSyncingSpas}
+            lastSyncedAt={syncTimestampTick >= 0 ? getSpasLastSyncTimestamp(activeCompany.id, selectedFy) : 0}
             onDeleteRecord={handleDeleteSalesRecord}
             onClearAll={handleClearSalesForStation}
           />
@@ -904,9 +1458,13 @@ export default function App() {
             company={activeCompany}
             records={currentPurchases}
             fiscalYear={selectedFy}
+            dateRange={syncDateRange}
+            onDateRangeChange={setSyncDateRange}
+            onResetDateRange={handleResetSyncDateRange}
             onOpenNocSync={() => setIsNocSyncOpen(true)}
             onOpenManualEntry={() => setIsManualPurchaseOpen(true)}
             onOpenImportModal={() => setIsImportPurchasesOpen(true)}
+            lastSyncedAt={syncTimestampTick >= 0 ? getNocLastSyncTimestamp(activeCompany.id, selectedFy) : 0}
             onDeleteRecord={handleDeletePurchaseRecord}
             onClearAll={handleClearPurchasesForStation}
           />
@@ -1024,6 +1582,8 @@ export default function App() {
         }}
         onOpenCalendarModal={() => setIsGlobalCalendarOpen(true)}
         onPullRemotePumps={handlePullRemoteData}
+        onOpenCloudSync={() => setIsCloudSyncOpen(true)}
+        firebaseEmail={firebaseUser?.email || null}
         onResetData={handleResetData}
       />
 
@@ -1040,6 +1600,7 @@ export default function App() {
         onClose={() => setIsNocSyncOpen(false)}
         activeCompany={activeCompany}
         fiscalYear={selectedFy}
+        dateRange={syncDateRange}
         existingRecords={currentPurchases}
         onSyncComplete={handleAddPurchaseRecords}
       />
@@ -1089,6 +1650,28 @@ export default function App() {
       <NepalCalendarModal
         isOpen={isGlobalCalendarOpen}
         onClose={() => setIsGlobalCalendarOpen(false)}
+      />
+
+      <FirebaseSyncModal
+        isOpen={isCloudSyncOpen}
+        onClose={() => setIsCloudSyncOpen(false)}
+        user={firebaseUser}
+        authReady={authReady}
+        isSyncing={isCloudSyncing}
+        autoSyncEnabled={autoSyncEnabled}
+        onToggleAutoSync={(enabled) => {
+          setAutoSyncEnabled(enabled);
+          localStorage.setItem('autovat_firebase_autosync', enabled ? '1' : '0');
+        }}
+        planSummary={cloudPlanSummary}
+        lastUploadResult={lastUploadResult}
+        lastSyncedAt={lastCloudSyncedAt}
+        quotaError={cloudQuotaError}
+        syncError={cloudSyncError}
+        onSignIn={handleFirebaseSignIn}
+        onSignOut={handleFirebaseSignOut}
+        onUploadNow={(forceFull) => void handleUploadToFirebase(Boolean(forceFull), false)}
+        onPullFromCloud={() => void handlePullFromFirebase(true)}
       />
 
       {/* Clean quiet footer */}

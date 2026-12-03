@@ -7,7 +7,7 @@ import {
   mergeUniquePurchaseRecords,
   reconcileLiveNocPurchaseRecords,
 } from '../utils/storageAndExport';
-import { mapAdDateToBs, parseFiscalYearStartBsYear } from '../utils/nepalCalendar';
+import { getFiscalYearAdBounds, mapAdDateToBs } from '../utils/nepalCalendar';
 import { formatRs, formatLiters } from '../utils/vatAndStockCalculations';
 import { 
   X, 
@@ -29,6 +29,7 @@ interface NocPortalSyncModalProps {
   onClose: () => void;
   activeCompany: Company;
   fiscalYear: string;
+  dateRange?: { startAd: string; endAd: string };
   existingRecords?: PurchaseRecord[];
   onSyncComplete: (newChalans: PurchaseRecord[], options?: { replaceSynced?: boolean }) => void;
 }
@@ -38,6 +39,7 @@ export const NocPortalSyncModal: React.FC<NocPortalSyncModalProps> = ({
   onClose,
   activeCompany,
   fiscalYear,
+  dateRange,
   existingRecords = [],
   onSyncComplete,
 }) => {
@@ -57,11 +59,15 @@ export const NocPortalSyncModal: React.FC<NocPortalSyncModalProps> = ({
 
   const todayAd = getNepalTodayAdIso();
   const todayBsInfo = mapAdDateToBs(todayAd);
-  const fyStartBsYear = parseFiscalYearStartBsYear(fiscalYear) || 2083;
-  const startBsLabel = `${fyStartBsYear}.04.01`;
-  const startAdLabel = fyStartBsYear === 2083 ? '2026-07-17' : `${fyStartBsYear - 57}-07-17`;
-  const endAdLabel = fyStartBsYear === 2083 && todayAd < '2027-07-16' ? todayAd : '2027-07-16';
-  const endBsLabel = fyStartBsYear === 2083 && todayAd < '2027-07-16' ? todayBsInfo.bsDate : `${fyStartBsYear + 1}.03.32`;
+  const fyBounds = getFiscalYearAdBounds(fiscalYear);
+  const startAdLabel = dateRange?.startAd || fyBounds.startAd;
+  const rawEndAd = dateRange?.endAd || fyBounds.endAd;
+  const endAdLabel = rawEndAd >= startAdLabel ? rawEndAd : startAdLabel;
+  const startBsLabel = mapAdDateToBs(startAdLabel).bsDate;
+  const endBsLabel = mapAdDateToBs(endAdLabel).bsDate;
+  const coversFullFy =
+    startAdLabel <= fyBounds.startAd &&
+    (endAdLabel >= fyBounds.endAd || endAdLabel >= fyBounds.adEndFull);
 
   const runSync = useCallback(
     async (overrideUser?: string, overridePass?: string, overrideDepot?: string) => {
@@ -151,7 +157,7 @@ export const NocPortalSyncModal: React.FC<NocPortalSyncModalProps> = ({
     setSyncedRecords(snap.records);
   };
 
-  const isFullFyLiveReconcile = syncScope === 'full_fy' && syncSource === 'live_portal';
+  const isFullFyLiveReconcile = syncScope === 'full_fy' && syncSource === 'live_portal' && coversFullFy;
 
   const handleConfirmImport = () => {
     if (syncedRecords && syncedRecords.length > 0) {
@@ -211,11 +217,11 @@ export const NocPortalSyncModal: React.FC<NocPortalSyncModalProps> = ({
           <div className="bg-gradient-to-r from-amber-50 to-amber-100/60 dark:from-amber-950/40 dark:to-amber-900/20 border border-amber-200 dark:border-amber-800/80 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
             <div className="space-y-1">
               <span className="text-[10px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300 block">
-                STATUTORY FISCAL YEAR HARVEST RANGE
+                {coversFullFy ? 'STATUTORY FISCAL YEAR HARVEST RANGE' : 'SELECTED APP DATE RANGE'}
               </span>
               <div className="text-sm font-black text-slate-900 dark:text-white font-mono flex items-center gap-2">
                 <Calendar className="w-4 h-4 text-amber-600" />
-                <span>BS: {startBsLabel} → {endBsLabel} (Up to Today)</span>
+                <span>BS: {startBsLabel} → {endBsLabel}</span>
               </div>
               <div className="text-xs text-slate-600 dark:text-slate-400 font-mono">
                 AD: {startAdLabel} → {endAdLabel} · {fiscalYear}
@@ -318,9 +324,13 @@ export const NocPortalSyncModal: React.FC<NocPortalSyncModalProps> = ({
                     >
                       <Database className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
                       <div>
-                        <div className="text-xs font-bold">Full Fiscal Year ({startBsLabel} to {endBsLabel})</div>
+                        <div className="text-xs font-bold">
+                          {coversFullFy ? 'Full Fiscal Year' : 'Selected Date Range'} ({startBsLabel} to {endBsLabel})
+                        </div>
                         <div className="text-[11px] text-slate-500 mt-0.5">
-                          Fetches all NOC purchases from FY start through today ({todayBsInfo.bsDate}).
+                          {coversFullFy
+                            ? `Fetches all NOC purchases from FY start through ${endBsLabel}.`
+                            : `Fetches NOC purchases for ${startAdLabel} → ${endAdLabel} without overwriting other dates.`}
                         </div>
                       </div>
                     </button>

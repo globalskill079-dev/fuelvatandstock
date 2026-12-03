@@ -14,9 +14,83 @@ import { getAuthenticNocPurchases, AUTHENTIC_NOC_FY2083_PURCHASES } from './real
 const COMPANIES_STORAGE_KEY = 'autovat_nepal_user_pumps_v2';
 const SALES_STORAGE_KEY = 'autovat_nepal_user_sales_v2';
 const PURCHASES_STORAGE_KEY = 'autovat_nepal_user_purchases_v2';
+const SALES_IDB_FLAG_KEY = 'autovat_nepal_sales_in_idb_v1';
+const PURCHASES_IDB_FLAG_KEY = 'autovat_nepal_purchases_in_idb_v1';
 const ACTIVE_STATION_STORAGE_KEY = 'autovat_nepal_user_active_station_v2';
 const ACTIVE_FY_STORAGE_KEY = 'autovat_nepal_user_active_fy_v2';
 const NOC_SYNC_TIMESTAMPS_KEY = 'autovat_nepal_noc_last_sync_v1';
+const SPAS_SYNC_TIMESTAMPS_KEY = 'autovat_nepal_spas_last_sync_v1';
+
+const STORAGE_IDB_NAME = 'autovat_nepal_storage_v1';
+const STORAGE_IDB_STORE = 'registers';
+
+function openRegistersDb(): Promise<IDBDatabase | null> {
+  if (typeof window === 'undefined' || !('indexedDB' in window)) {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    try {
+      const req = window.indexedDB.open(STORAGE_IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORAGE_IDB_STORE)) {
+          db.createObjectStore(STORAGE_IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function idbGetValue<T>(key: string): Promise<T | null> {
+  const db = await openRegistersDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORAGE_IDB_STORE, 'readonly');
+      const store = tx.objectStore(STORAGE_IDB_STORE);
+      const req = store.get(key);
+      req.onsuccess = () => resolve((req.result as T) ?? null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function idbSetValue(key: string, val: unknown): Promise<boolean> {
+  const db = await openRegistersDb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORAGE_IDB_STORE, 'readwrite');
+      const store = tx.objectStore(STORAGE_IDB_STORE);
+      store.put(val, key);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+async function idbClearAll(): Promise<void> {
+  const db = await openRegistersDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORAGE_IDB_STORE, 'readwrite');
+      tx.objectStore(STORAGE_IDB_STORE).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
 
 export const NOC_BACKGROUND_SYNC_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
 
@@ -562,17 +636,44 @@ export function loadStoredSales(): SalesRecord[] {
         return enriched;
       }
     }
+    if (localStorage.getItem(SALES_IDB_FLAG_KEY) === '1') {
+      return [];
+    }
   } catch (err) {
     console.error('Failed to load sales from localStorage:', err);
   }
   return AUTHENTIC_PUMP_SALES_RECORDS;
 }
 
+export async function loadPersistedSalesFromDb(): Promise<SalesRecord[] | null> {
+  const fromIdb = await idbGetValue<SalesRecord[]>('sales_v2');
+  if (Array.isArray(fromIdb) && fromIdb.length > 0) {
+    const { records: enriched, updatedCount } = enrichSalesReturnOriginalRefs(fromIdb);
+    if (updatedCount > 0) {
+      void idbSetValue('sales_v2', enriched);
+    }
+    return enriched;
+  }
+  return null;
+}
+
 export function saveStoredSales(records: SalesRecord[]): void {
+  void idbSetValue('sales_v2', records).then((ok) => {
+    if (ok) {
+      try {
+        localStorage.setItem(SALES_IDB_FLAG_KEY, '1');
+      } catch {}
+    }
+  });
   try {
     localStorage.setItem(SALES_STORAGE_KEY, JSON.stringify(records));
   } catch (err) {
-    console.error('Failed to save sales to localStorage:', err);
+    // Exceeded ~5MB localStorage quota (e.g. full-year multi-pump itemwise sales); keep IDB as source of truth
+    try {
+      localStorage.removeItem(SALES_STORAGE_KEY);
+      localStorage.setItem(SALES_IDB_FLAG_KEY, '1');
+    } catch {}
+    console.warn('Sales dataset moved to IndexedDB due to localStorage size limit:', err);
   }
 }
 
@@ -942,6 +1043,9 @@ export function loadStoredPurchases(): PurchaseRecord[] {
         }
       }
     }
+    if (localStorage.getItem(PURCHASES_IDB_FLAG_KEY) === '1') {
+      return [];
+    }
   } catch (err) {
     console.error('Failed to load purchases from localStorage:', err);
   }
@@ -953,11 +1057,34 @@ export function loadStoredPurchases(): PurchaseRecord[] {
   return defaults;
 }
 
+export async function loadPersistedPurchasesFromDb(): Promise<PurchaseRecord[] | null> {
+  const fromIdb = await idbGetValue<PurchaseRecord[]>('purchases_v2');
+  if (Array.isArray(fromIdb) && fromIdb.length > 0) {
+    const { records: deduped, removedCount, repairedCount } = deduplicateStoredPurchases(fromIdb);
+    if (removedCount > 0 || (repairedCount || 0) > 0) {
+      void idbSetValue('purchases_v2', deduped);
+    }
+    return deduped;
+  }
+  return null;
+}
+
 export function saveStoredPurchases(records: PurchaseRecord[]): void {
+  void idbSetValue('purchases_v2', records).then((ok) => {
+    if (ok) {
+      try {
+        localStorage.setItem(PURCHASES_IDB_FLAG_KEY, '1');
+      } catch {}
+    }
+  });
   try {
     localStorage.setItem(PURCHASES_STORAGE_KEY, JSON.stringify(records));
   } catch (err) {
-    console.error('Failed to save purchases to localStorage:', err);
+    try {
+      localStorage.removeItem(PURCHASES_STORAGE_KEY);
+      localStorage.setItem(PURCHASES_IDB_FLAG_KEY, '1');
+    } catch {}
+    console.warn('Purchases dataset moved to IndexedDB due to localStorage size limit:', err);
   }
 }
 
@@ -989,9 +1116,13 @@ export function clearAllApplicationData(): void {
   localStorage.removeItem(COMPANIES_STORAGE_KEY);
   localStorage.removeItem(SALES_STORAGE_KEY);
   localStorage.removeItem(PURCHASES_STORAGE_KEY);
+  localStorage.removeItem(SALES_IDB_FLAG_KEY);
+  localStorage.removeItem(PURCHASES_IDB_FLAG_KEY);
   localStorage.removeItem(ACTIVE_STATION_STORAGE_KEY);
   localStorage.removeItem(ACTIVE_FY_STORAGE_KEY);
   localStorage.removeItem(NOC_SYNC_TIMESTAMPS_KEY);
+  localStorage.removeItem(SPAS_SYNC_TIMESTAMPS_KEY);
+  void idbClearAll();
 }
 
 export function loadActiveFy(): string {
@@ -1623,7 +1754,7 @@ function parseSalesWorksheetRows(
       if (rawProductStr && product === 'Other') {
         notesParts.push(rawProductStr);
       }
-      if (unitStr && unitStr.toUpperCase() !== 'LTR') {
+      if (product === 'Other' && unitStr && unitStr.toUpperCase() !== 'LTR') {
         notesParts.push(`Unit: ${unitStr}`);
       }
 
@@ -2948,6 +3079,35 @@ export function setNocLastSyncTimestamp(
     const map = raw ? (JSON.parse(raw) as Record<string, number>) : {};
     map[`${stationId}::${fy}`] = timestamp;
     localStorage.setItem(NOC_SYNC_TIMESTAMPS_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getSpasLastSyncTimestamp(stationId: string, fy: string): number {
+  if (!stationId) return 0;
+  try {
+    const raw = localStorage.getItem(SPAS_SYNC_TIMESTAMPS_KEY);
+    if (!raw) return 0;
+    const map = JSON.parse(raw) as Record<string, number>;
+    const val = map[`${stationId}::${fy}`];
+    return typeof val === 'number' && Number.isFinite(val) ? val : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function setSpasLastSyncTimestamp(
+  stationId: string,
+  fy: string,
+  timestamp: number = Date.now()
+): void {
+  if (!stationId) return;
+  try {
+    const raw = localStorage.getItem(SPAS_SYNC_TIMESTAMPS_KEY);
+    const map = raw ? (JSON.parse(raw) as Record<string, number>) : {};
+    map[`${stationId}::${fy}`] = timestamp;
+    localStorage.setItem(SPAS_SYNC_TIMESTAMPS_KEY, JSON.stringify(map));
   } catch {
     // Ignore storage errors
   }

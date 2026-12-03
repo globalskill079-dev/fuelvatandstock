@@ -524,6 +524,60 @@ export function getFiscalYearAdBounds(selectedFy: string, referenceNow: Date = n
 }
 
 /**
+ * Determines the SPAS sync date window for a petrol pump station:
+ * - If the station already has sales records from earlier Nepali months in the selected FY,
+ *   syncs incrementally from the 1st of the running Nepali month through today.
+ * - If the station has no sales data yet (or lacks earlier-month data before the running month),
+ *   syncs across all earlier periods from the start of the selected Fiscal Year (Shrawan 1) through today.
+ */
+export function getSpasSyncDateBounds(
+  selectedFy: string,
+  existingStationFySales: Array<{ nepaliDate?: string; date?: string }>,
+  referenceNow?: Date
+): {
+  fiscalYear: string;
+  startBsYear: number;
+  startAd: string;
+  endAd: string;
+  adEndFull: string;
+  bsStart: string;
+  bsEnd: string;
+  monthName: string;
+  isFullFySync: boolean;
+} {
+  const monthBounds = getRunningNepaliMonthAdBounds(selectedFy, referenceNow);
+  const fyBounds = getFiscalYearAdBounds(selectedFy, referenceNow);
+
+  const hasEarlierPeriodSales = existingStationFySales.some((r) => {
+    const bsClean = (r.nepaliDate || '').trim().replace(/[/-]/g, '.');
+    if (/^20\d{2}\.\d{2}\.\d{2}/.test(bsClean)) {
+      return bsClean < monthBounds.bsStart;
+    }
+    return r.date ? r.date < monthBounds.startAd : false;
+  });
+
+  if (existingStationFySales.length > 0 && hasEarlierPeriodSales) {
+    return {
+      ...monthBounds,
+      isFullFySync: false,
+    };
+  }
+
+  const nextSuffix = String((fyBounds.startBsYear + 1) % 1000).padStart(3, '0');
+  return {
+    fiscalYear: fyBounds.fiscalYear,
+    startBsYear: fyBounds.startBsYear,
+    startAd: fyBounds.startAd,
+    endAd: fyBounds.endAd,
+    adEndFull: fyBounds.adEndFull,
+    bsStart: `${fyBounds.startBsYear}.04.01`,
+    bsEnd: monthBounds.bsEnd,
+    monthName: `Full FY ${fyBounds.startBsYear}-${nextSuffix}`,
+    isFullFySync: true,
+  };
+}
+
+/**
  * Normalizes and fills missing BS/AD date pairs for table display and sorting.
  */
 export function formatRegisterDualDates(

@@ -681,7 +681,23 @@ export const ReturnRegisterView: React.FC<ReturnRegisterViewProps> = ({
                             (row.notes && !/^(auto-captured|spas sales return|spas import|excel import|manual)/i.test(row.notes.trim())
                               ? row.notes.trim()
                               : '');
-                          return detail && detail.toLowerCase() !== row.product.toLowerCase() ? (
+                          const prodUpper = (row.product || '').trim().toUpperCase();
+                          const isDiesel = prodUpper === 'DIESEL' || prodUpper === 'HSD';
+                          const isPetrol = prodUpper === 'PETROL' || prodUpper === 'MS';
+                          const tokens = (detail || '').trim().toUpperCase().split(/[\s\-/()·]+/).filter(Boolean);
+                          const isRedundant =
+                            !detail ||
+                            detail.trim().toLowerCase() === (row.product || '').trim().toLowerCase() ||
+                            ((isDiesel || isPetrol) &&
+                              (/^unit\s*:\s*/i.test(detail.trim()) ||
+                                (tokens.length > 0 &&
+                                  tokens.every((t) =>
+                                    (isDiesel
+                                      ? new Set(['DIESEL', 'HSD', 'BS', 'VI', 'IV'])
+                                      : new Set(['PETROL', 'MS', 'BS', 'VI', 'IV'])
+                                    ).has(t)
+                                  ))));
+                          return !isRedundant ? (
                             <span className="text-[11px] text-slate-500 dark:text-slate-400 leading-tight max-w-[200px]">
                               {detail}
                             </span>

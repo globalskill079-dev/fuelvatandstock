@@ -18,7 +18,8 @@ import {
   Copy,
   Save,
   ClipboardPaste,
-  Puzzle
+  Puzzle,
+  Database
 } from 'lucide-react';
 
 interface SettingsModalProps {
@@ -35,6 +36,8 @@ interface SettingsModalProps {
   onOpenSalesImport?: () => void;
   onOpenCalendarModal?: () => void;
   onPullRemotePumps?: () => void;
+  onOpenCloudSync?: () => void;
+  firebaseEmail?: string | null;
   onResetData: () => void;
 }
 
@@ -52,6 +55,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenSalesImport,
   onOpenCalendarModal,
   onPullRemotePumps,
+  onOpenCloudSync,
+  firebaseEmail,
   onResetData,
 }) => {
   const [confirmReset, setConfirmReset] = useState(false);
@@ -269,8 +274,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             <div className="pt-2.5 border-t border-sky-200/70 dark:border-sky-800/50 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div className="text-[11px] text-slate-700 dark:text-slate-300 leading-snug">
-                <strong className="text-sky-950 dark:text-sky-200 block">Auto-Fill SPAS Filters, Download Itemwise &amp; Catch Excel (v2.2.5)</strong>
-                Load in <code>chrome://extensions</code> (Developer Mode → Load unpacked), then refresh this AutoVAT page once (F5) so <strong>Sync SPAS</strong> starts immediately from the 1st of the running Nepali month.
+                <strong className="text-sky-950 dark:text-sky-200 block">Auto-Login, Open Sales Register &amp; Catch Excel (v2.2.9)</strong>
+                Load in <code>chrome://extensions</code> (Developer Mode → Load unpacked), then refresh this AutoVAT page once (F5) so the extension auto-logs into SPAS, opens Sales VAT Register, and syncs from the 1st of the running Nepali month.
               </div>
               <button
                 type="button"
@@ -474,6 +479,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
               <span className="text-[10px] bg-amber-200/80 dark:bg-amber-900/60 px-2 py-0.5 rounded text-amber-900 dark:text-amber-200 font-mono font-bold">
                 5 Stations
+              </span>
+            </button>
+          )}
+
+          {onOpenCloudSync && (
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenCloudSync();
+              }}
+              className="w-full flex items-center justify-between p-3 bg-emerald-50/70 hover:bg-emerald-100/70 dark:bg-emerald-950/30 dark:hover:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800/70 rounded-xl text-xs font-bold text-emerald-950 dark:text-emerald-200 transition cursor-pointer"
+            >
+              <div className="flex items-center gap-2">
+                <Database className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                <div className="text-left">
+                  <span className="block">Firebase Cloud Database &amp; Quota-Safe Sync</span>
+                  <span className="text-[10px] font-normal text-slate-600 dark:text-slate-400">
+                    {firebaseEmail ? `Connected as ${firebaseEmail}` : 'Sign in with Google to upload & sync your registers'}
+                  </span>
+                </div>
+              </div>
+              <span className="text-[10px] bg-emerald-200/80 dark:bg-emerald-900/60 px-2 py-0.5 rounded text-emerald-900 dark:text-emerald-200 font-bold">
+                Manage →
               </span>
             </button>
           )}

@@ -1,0 +1,435 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default-deny all unspecified paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Security Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isBoundedNumber(val, minVal, maxVal) {
+      return (val is int || val is float) && val >= minVal && val <= maxVal;
+    }
+
+    function hasUserProfile(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    function hasStation(userId, stationId) {
+      return exists(/databases/$(database)/documents/users/$(userId)/stations/$(stationId));
+    }
+
+    // --- Validation Blueprints (Anti-Update-Gap) ---
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'displayName',
+          'email',
+          'activeStationId',
+          'activeFy',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'displayName',
+          'email',
+          'activeStationId',
+          'activeFy',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isBoundedString(data.displayName, 0, 120)
+        && isBoundedString(data.email, 0, 200)
+        && isBoundedString(data.activeStationId, 0, 128)
+        && isBoundedString(data.activeFy, 0, 64)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStation(data, stationId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'id',
+          'name',
+          'location',
+          'code',
+          'pan',
+          'depot',
+          'portalLoginSet',
+          'softwareLinked',
+          'msOpeningStockL',
+          'hsdOpeningStockL',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'id',
+          'name',
+          'location',
+          'code',
+          'pan',
+          'depot',
+          'portalLoginSet',
+          'portalUsername',
+          'portalPassword',
+          'portalUrl',
+          'softwareLinked',
+          'softwareType',
+          'softwareHostUrl',
+          'softwareUsername',
+          'softwarePassword',
+          'isActive',
+          'msOpeningStockL',
+          'hsdOpeningStockL',
+          'msTankCapacityL',
+          'hsdTankCapacityL',
+          'msPhysicalDipL',
+          'hsdPhysicalDipL',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.id)
+        && data.id == stationId
+        && isBoundedString(data.name, 1, 160)
+        && isBoundedString(data.location, 0, 160)
+        && isBoundedString(data.code, 0, 64)
+        && isBoundedString(data.pan, 0, 64)
+        && isBoundedString(data.depot, 0, 120)
+        && data.portalLoginSet is bool
+        && data.softwareLinked is bool
+        && isBoundedNumber(data.msOpeningStockL, 0, 100000000)
+        && isBoundedNumber(data.hsdOpeningStockL, 0, 100000000)
+        && (!('portalUsername' in data) || isBoundedString(data.portalUsername, 0, 120))
+        && (!('portalPassword' in data) || isBoundedString(data.portalPassword, 0, 200))
+        && (!('portalUrl' in data) || isBoundedString(data.portalUrl, 0, 256))
+        && (!('softwareType' in data) || isBoundedString(data.softwareType, 0, 120))
+        && (!('softwareHostUrl' in data) || isBoundedString(data.softwareHostUrl, 0, 512))
+        && (!('softwareUsername' in data) || isBoundedString(data.softwareUsername, 0, 120))
+        && (!('softwarePassword' in data) || isBoundedString(data.softwarePassword, 0, 200))
+        && (!('isActive' in data) || data.isActive is bool)
+        && (!('msTankCapacityL' in data) || isBoundedNumber(data.msTankCapacityL, 0, 100000000))
+        && (!('hsdTankCapacityL' in data) || isBoundedNumber(data.hsdTankCapacityL, 0, 100000000))
+        && (!('msPhysicalDipL' in data) || isBoundedNumber(data.msPhysicalDipL, 0, 100000000))
+        && (!('hsdPhysicalDipL' in data) || isBoundedNumber(data.hsdPhysicalDipL, 0, 100000000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceManifest(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'activeStationId',
+          'activeFy',
+          'globalHash',
+          'stationCount',
+          'chunkCount',
+          'totalSalesCount',
+          'totalPurchasesCount',
+          'chunkIds',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'activeStationId',
+          'activeFy',
+          'globalHash',
+          'stationCount',
+          'chunkCount',
+          'totalSalesCount',
+          'totalPurchasesCount',
+          'chunkIds',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isBoundedString(data.activeStationId, 0, 128)
+        && isBoundedString(data.activeFy, 0, 64)
+        && isBoundedString(data.globalHash, 1, 64)
+        && isBoundedNumber(data.stationCount, 0, 500)
+        && isBoundedNumber(data.chunkCount, 0, 5000)
+        && isBoundedNumber(data.totalSalesCount, 0, 10000000)
+        && isBoundedNumber(data.totalPurchasesCount, 0, 10000000)
+        && data.chunkIds is list
+        && data.chunkIds.size() <= 500
+        && (data.chunkIds.size() == 0 || isValidId(data.chunkIds[0]))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRegisterChunk(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'stationId',
+          'fiscalYear',
+          'kind',
+          'monthKey',
+          'chunkIndex',
+          'recordCount',
+          'contentHash',
+          'records',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'stationId',
+          'fiscalYear',
+          'kind',
+          'monthKey',
+          'chunkIndex',
+          'recordCount',
+          'contentHash',
+          'records',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.stationId)
+        && isBoundedString(data.fiscalYear, 1, 64)
+        && data.kind in ['sales', 'purchases']
+        && isBoundedString(data.monthKey, 1, 16)
+        && isBoundedNumber(data.chunkIndex, 0, 1000)
+        && isBoundedNumber(data.recordCount, 0, 200)
+        && isBoundedString(data.contentHash, 1, 64)
+        && data.records is list
+        && data.records.size() <= 200
+        && data.records.size() == data.recordCount
+        && (data.records.size() == 0 || data.records[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+    match /users/{userId} {
+      // PII isolated: only verified owner may get their profile; user listing is disabled
+      allow get: if isSignedIn() && isVerified() && isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'email',
+          'activeStationId',
+          'activeFy',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+
+      match /stations/{stationId} {
+        allow get: if isSignedIn()
+          && isVerified()
+          && isValidId(userId)
+          && isValidId(stationId)
+          && isOwner(userId)
+          && hasUserProfile(userId);
+        allow list: if isSignedIn()
+          && isVerified()
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+        allow create: if isSignedIn()
+          && isVerified()
+          && isValidId(userId)
+          && isValidId(stationId)
+          && isOwner(userId)
+          && isValidStation(incoming(), stationId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && hasUserProfile(userId);
+        allow update: if isSignedIn()
+          && isVerified()
+          && isValidId(userId)
+          && isValidId(stationId)
+          && isOwner(userId)
+          && isValidStation(incoming(), stationId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().id == existing().id
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name',
+            'location',
+            'code',
+            'pan',
+            'depot',
+            'portalLoginSet',
+            'portalUsername',
+            'portalPassword',
+            'portalUrl',
+            'softwareLinked',
+            'softwareType',
+            'softwareHostUrl',
+            'softwareUsername',
+            'softwarePassword',
+            'isActive',
+            'msOpeningStockL',
+            'hsdOpeningStockL',
+            'msTankCapacityL',
+            'hsdTankCapacityL',
+            'msPhysicalDipL',
+            'hsdPhysicalDipL',
+            'updatedAt'
+          ])
+          && hasUserProfile(userId);
+        allow delete: if isSignedIn()
+          && isVerified()
+          && isValidId(userId)
+          && isValidId(stationId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+      }
+
+      match /workspace/{docId} {
+        allow get: if isSignedIn()
+          && isVerified()
+          && isValidId(userId)
+          && isValidId(docId)
+          && docId == 'manifest'
+          && isOwner(userId)
+          && hasUserProfile(userId);
+        allow list: if false;
+        allow create: if isSignedIn()
+          && isVerified()
+          && isValidId(userId)
+          && isValidId(docId)
+          && docId == 'manifest'
+          && isOwner(userId)
+          && isValidWorkspaceManifest(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && hasUserProfile(userId);
+        allow update: if isSignedIn()
+          && isVerified()
+          && isValidId(userId)
+          && isValidId(docId)
+          && docId == 'manifest'
+          && isOwner(userId)
+          && isValidWorkspaceManifest(incoming())
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'activeStationId',
+            'activeFy',
+            'globalHash',
+            'stationCount',
+            'chunkCount',
+            'totalSalesCount',
+            'totalPurchasesCount',
+            'chunkIds',
+            'updatedAt'
+          ])
+          && hasUserProfile(userId);
+        allow delete: if isSignedIn()
+          && isVerified()
+          && isValidId(userId)
+          && isValidId(docId)
+          && docId == 'manifest'
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+      }
+
+      match /registerChunks/{chunkId} {
+        allow get: if isSignedIn()
+          && isVerified()
+          && isValidId(userId)
+          && isValidId(chunkId)
+          && isOwner(userId)
+          && hasUserProfile(userId);
+        allow list: if isSignedIn()
+          && isVerified()
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+        allow create: if isSignedIn()
+          && isVerified()
+          && isValidId(userId)
+          && isValidId(chunkId)
+          && isOwner(userId)
+          && isValidRegisterChunk(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && hasUserProfile(userId)
+          && hasStation(userId, incoming().stationId);
+        allow update: if isSignedIn()
+          && isVerified()
+          && isValidId(userId)
+          && isValidId(chunkId)
+          && isOwner(userId)
+          && isValidRegisterChunk(incoming())
+          && incoming().ownerId == existing().ownerId
+          && incoming().stationId == existing().stationId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'fiscalYear',
+            'kind',
+            'monthKey',
+            'chunkIndex',
+            'recordCount',
+            'contentHash',
+            'records',
+            'updatedAt'
+          ])
+          && hasUserProfile(userId)
+          && hasStation(userId, incoming().stationId);
+        allow delete: if isSignedIn()
+          && isVerified()
+          && isValidId(userId)
+          && isValidId(chunkId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}

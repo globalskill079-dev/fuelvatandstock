@@ -1,6 +1,6 @@
 import React from 'react';
 import { Company } from '../types';
-import { ChevronDown, Building2, Calendar, Settings } from 'lucide-react';
+import { ChevronDown, Building2, Calendar, Settings, Cloud, CloudOff, Loader2, AlertTriangle } from 'lucide-react';
 
 export type AppTheme = 'blue-light' | 'dark' | 'grey-light';
 
@@ -11,6 +11,11 @@ interface TopHeaderProps {
   selectedFy: string;
   onSelectFy: (fy: string) => void;
   onOpenSettings: () => void;
+  firebaseEmail?: string | null;
+  isCloudSyncing?: boolean;
+  isCloudQuotaPaused?: boolean;
+  pendingCloudWrites?: number;
+  onOpenCloudSync: () => void;
 }
 
 export const TopHeader: React.FC<TopHeaderProps> = ({
@@ -20,6 +25,11 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   selectedFy,
   onSelectFy,
   onOpenSettings,
+  firebaseEmail,
+  isCloudSyncing = false,
+  isCloudQuotaPaused = false,
+  pendingCloudWrites = 0,
+  onOpenCloudSync,
 }) => {
   return (
     <header className="bg-[#0b1523] border-b border-slate-800/80 px-6 py-3.5 sticky top-0 z-40 shadow-md">
@@ -109,14 +119,44 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
             </select>
           </div>
 
-          {/* Cloud Active Pill */}
-          <div className="bg-[#101c2e] border border-slate-700/70 rounded-xl px-3 py-1.5 flex items-center gap-2 shadow-xs">
-            <span className="relative flex h-2 w-2">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-              <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
+          {/* Real Firebase Database Sync Trigger */}
+          <button
+            type="button"
+            onClick={onOpenCloudSync}
+            title={
+              firebaseEmail
+                ? `Signed in as ${firebaseEmail} — Click to manage Firebase Cloud Backup`
+                : 'Sign in with Google to back up database to Firebase'
+            }
+            className={`border rounded-xl px-3 py-1.5 flex items-center gap-2 shadow-xs transition cursor-pointer ${
+              isCloudQuotaPaused
+                ? 'bg-rose-950/70 border-rose-700/80 text-rose-200 hover:bg-rose-900/70'
+                : firebaseEmail
+                ? 'bg-[#101c2e] hover:bg-[#132238] border-emerald-700/60 text-slate-100'
+                : 'bg-[#101c2e] hover:bg-[#132238] border-slate-700/70 text-slate-200'
+            }`}
+          >
+            {isCloudSyncing ? (
+              <Loader2 className="w-3.5 h-3.5 text-amber-400 animate-spin" />
+            ) : isCloudQuotaPaused ? (
+              <AlertTriangle className="w-3.5 h-3.5 text-rose-400" />
+            ) : firebaseEmail ? (
+              <Cloud className="w-3.5 h-3.5 text-emerald-400" />
+            ) : (
+              <CloudOff className="w-3.5 h-3.5 text-amber-400" />
+            )}
+            <span className="text-xs font-semibold">
+              {isCloudSyncing
+                ? 'Syncing...'
+                : isCloudQuotaPaused
+                ? 'Quota Paused'
+                : firebaseEmail
+                ? pendingCloudWrites > 0
+                  ? 'Upload Ready'
+                  : 'Firebase Synced'
+                : 'Firebase Backup'}
             </span>
-            <span className="text-xs font-semibold text-slate-200">Cloud Active</span>
-          </div>
+          </button>
 
           {/* Settings Gear Icon Button */}
           <button

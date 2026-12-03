@@ -1,0 +1,399 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private workspace owner profile anchored to Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Google account display name."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 0,
+          "maxLength": 200,
+          "description": "Verified Google account email."
+        },
+        "activeStationId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128,
+          "description": "Last selected active petrol pump station ID."
+        },
+        "activeFy": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64,
+          "description": "Last selected Nepal fiscal year label."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "displayName",
+        "email",
+        "activeStationId",
+        "activeFy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Station": {
+      "title": "Station",
+      "description": "Petrol pump dealership metadata, opening stocks, and portal sync configuration.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique station identifier matching document ID."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Petrol pump dealership name."
+        },
+        "location": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 160,
+          "description": "Station location."
+        },
+        "code": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64,
+          "description": "NOC dealer code."
+        },
+        "pan": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64,
+          "description": "IRD PAN number."
+        },
+        "depot": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "NOC depot name."
+        },
+        "portalLoginSet": {
+          "type": "boolean",
+          "description": "Whether NOC portal credentials are configured."
+        },
+        "portalUsername": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "NOC e-Service username."
+        },
+        "portalPassword": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 200,
+          "description": "NOC e-Service password."
+        },
+        "portalUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 256,
+          "description": "NOC portal domain."
+        },
+        "softwareLinked": {
+          "type": "boolean",
+          "description": "Whether SPAS ERP software is linked."
+        },
+        "softwareType": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Billing software type label."
+        },
+        "softwareHostUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 512,
+          "description": "SPAS sales register host URL."
+        },
+        "softwareUsername": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "SPAS username."
+        },
+        "softwarePassword": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 200,
+          "description": "SPAS password."
+        },
+        "isActive": {
+          "type": "boolean",
+          "description": "Whether station is currently active."
+        },
+        "msOpeningStockL": {
+          "type": "number",
+          "description": "Opening Petrol (MS) stock in liters."
+        },
+        "hsdOpeningStockL": {
+          "type": "number",
+          "description": "Opening Diesel (HSD) stock in liters."
+        },
+        "msTankCapacityL": {
+          "type": "number",
+          "description": "Petrol tank capacity in liters."
+        },
+        "hsdTankCapacityL": {
+          "type": "number",
+          "description": "Diesel tank capacity in liters."
+        },
+        "msPhysicalDipL": {
+          "type": "number",
+          "description": "Latest MS physical dip reading."
+        },
+        "hsdPhysicalDipL": {
+          "type": "number",
+          "description": "Latest HSD physical dip reading."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "id",
+        "name",
+        "location",
+        "code",
+        "pan",
+        "depot",
+        "portalLoginSet",
+        "softwareLinked",
+        "msOpeningStockL",
+        "hsdOpeningStockL",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkspaceManifest": {
+      "title": "WorkspaceManifest",
+      "description": "Single-document sync manifest storing global content hash and bounded chunk ID list so startup checks use only 1 Firestore read.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "activeStationId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128,
+          "description": "Selected station ID."
+        },
+        "activeFy": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64,
+          "description": "Selected fiscal year label."
+        },
+        "globalHash": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Combined FNV-1a digest of stations and register chunks."
+        },
+        "stationCount": {
+          "type": "number",
+          "description": "Number of stations synced."
+        },
+        "chunkCount": {
+          "type": "number",
+          "description": "Number of active register chunks."
+        },
+        "totalSalesCount": {
+          "type": "number",
+          "description": "Total synced sales/credit-note records."
+        },
+        "totalPurchasesCount": {
+          "type": "number",
+          "description": "Total synced purchase/debit-note records."
+        },
+        "chunkIds": {
+          "type": "array",
+          "description": "Bounded list (max 500) of active chunk IDs for orphan cleanup without collection scans."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "activeStationId",
+        "activeFy",
+        "globalHash",
+        "stationCount",
+        "chunkCount",
+        "totalSalesCount",
+        "totalPurchasesCount",
+        "chunkIds",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RegisterChunk": {
+      "title": "RegisterChunk",
+      "description": "Quota-safe batched document storing up to 200 sales or purchase register rows scoped by station, fiscal year, and Nepali month.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "stationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent station ID."
+        },
+        "fiscalYear": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Fiscal year label."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "sales",
+            "purchases"
+          ],
+          "description": "Register kind stored in this chunk."
+        },
+        "monthKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16,
+          "description": "Nepali month key (01-12 or other)."
+        },
+        "chunkIndex": {
+          "type": "number",
+          "description": "Zero-based shard index inside the month."
+        },
+        "recordCount": {
+          "type": "number",
+          "description": "Count of records inside this chunk (0-200)."
+        },
+        "contentHash": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Deterministic content hash used to skip unchanged chunk writes."
+        },
+        "records": {
+          "type": "array",
+          "description": "Bounded batch of up to 200 normalized sales or purchase register objects."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "stationId",
+        "fiscalYear",
+        "kind",
+        "monthKey",
+        "chunkIndex",
+        "recordCount",
+        "contentHash",
+        "records",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Private owner profile document."
+    },
+    "/users/{userId}/stations/{stationId}": {
+      "schema": {
+        "$ref": "#/entities/Station"
+      },
+      "description": "User-owned petrol pump dealership documents."
+    },
+    "/users/{userId}/workspace/{docId}": {
+      "schema": {
+        "$ref": "#/entities/WorkspaceManifest"
+      },
+      "description": "Single-document sync manifest (docId = 'manifest') for 1-read delta checks."
+    },
+    "/users/{userId}/registerChunks/{chunkId}": {
+      "schema": {
+        "$ref": "#/entities/RegisterChunk"
+      },
+      "description": "Quota-safe month-sharded sales and purchase register chunks (max 200 records per doc)."
+    }
+  }
+}

@@ -119,9 +119,9 @@ export function getSpasExtensionFiles(): Record<string, string> {
     {
       manifest_version: 3,
       name: 'AutoVAT Nepal - SPAS Download Catcher',
-      version: '2.2.5',
+      version: '2.2.9',
       description:
-        'Automatically fills SPAS Sales VAT Register from the 1st of the running Nepali month (and Invoice/Return filters), downloads Itemwise Register, and loads it into AutoVAT Nepal for verification.',
+        'Automatically logs into SPAS ERP, navigates to Sales VAT Register, fills filters from the 1st of the running Nepali month, downloads Itemwise Register, and loads it into AutoVAT Nepal.',
       permissions: ['downloads', 'storage', 'tabs', 'activeTab', 'scripting'],
       host_permissions: [
         '*://spas.taradigitalsolution.com.np/*',
@@ -191,8 +191,11 @@ export function getSpasExtensionFiles(): Record<string, string> {
   let lastAutoFilledRoute = '';
   let autoFillInProgress = false;
   let pendingSyncJob = null;
+  let lastHandledJobKey = '';
+  let stationCreds = null;
   let syncJobRunning = false;
-  let loginAttemptedForJob = false;
+  let loginInProgress = false;
+  let postLoginNavRunning = false;
 
   function recordReturnRefPair(billNo, refNo) {
     const b = String(billNo || '').trim().toUpperCase();
@@ -320,7 +323,10 @@ export function getSpasExtensionFiles(): Record<string, string> {
   let activeFyConfig = computeDefaultFyConfig();
 
   function isSalesRegisterPage() {
-    return /salesvatregister|detailsalesvatregister/i.test(location.href);
+    if (!/salesvatregister|detailsalesvatregister/i.test(location.href)) return false;
+    if (/\\/(login|signin|sign-in|auth)(\\/|\\?|$)/i.test(location.pathname + location.hash)) return false;
+    if (findVisiblePasswordInput()) return false;
+    return true;
   }
 
   function ensureBadge() {
@@ -788,7 +794,14 @@ export function getSpasExtensionFiles(): Record<string, string> {
     const endInput = findDateInput(/ending\\s*date|to\\s*date/i);
     if (!startInput || !endInput) return false;
 
-    const currentRouteKey = location.pathname + '|' + (activeFyConfig.fiscalYear || '');
+    const currentRouteKey =
+      location.pathname +
+      '|' +
+      (activeFyConfig.fiscalYear || '') +
+      '|' +
+      (activeFyConfig.startAd || '') +
+      '|' +
+      (activeFyConfig.endAd || '');
     if (!forceRun && !andDownloadItemwise && lastAutoFilledRoute === currentRouteKey) return true;
 
     autoFillInProgress = true;
@@ -835,33 +848,466 @@ export function getSpasExtensionFiles(): Record<string, string> {
     }
   }
 
-  async function tryAutoLoginIfOnLoginScreen(job) {
-    if (!job || loginAttemptedForJob || isSalesRegisterPage()) return false;
-    const passInput = document.querySelector('input[type="password"]');
-    if (!passInput || !job.username || !job.password) return false;
-    const userInput =
-      document.querySelector('input[formcontrolname*="user" i], input[name*="user" i], input[placeholder*="user" i], input[type="text"], input[type="email"]');
-    if (!userInput) return false;
+  function extractSlugFromUrl(rawUrl) {
+    try {
+      const u = new URL(String(rawUrl || '').startsWith('http') ? rawUrl : 'http://' + rawUrl);
+      const first = (u.pathname.split('/').filter(Boolean)[0] || '').toLowerCase();
+      if (!first || /^(login|signin|dashboard|ft|irdcompliance|salesvatregister)$/i.test(first)) return '';
+      return first;
+    } catch {
+      return '';
+    }
+  }
 
-    loginAttemptedForJob = true;
-    setAngularInputValue(userInput, job.username, true);
-    await sleep(80);
-    setAngularInputValue(passInput, job.password, true);
-    await sleep(100);
-    const submitBtn =
-      document.querySelector('button[type="submit"]') ||
-      Array.from(document.querySelectorAll('button')).find((b) => /login|sign\\s*in|submit/i.test((b.innerText || '').trim()));
-    if (submitBtn) {
-      flashBadge('Signing into SPAS...', true);
-      submitBtn.click();
-      return true;
+  function getCurrentSpasSlug() {
+    return extractSlugFromUrl(location.href);
+  }
+
+  function isElementVisible(el) {
+    if (!el) return false;
+    try {
+      const st = window.getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 16 && r.height > 10;
+    } catch {
+      return false;
+    }
+  }
+
+  function findVisiblePasswordInput() {
+    const passInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(isElementVisible);
+    if (passInputs.length > 0) return passInputs[0];
+
+    const fields = document.querySelectorAll('mat-form-field, .mat-form-field, .mat-mdc-form-field, .form-group');
+    for (const box of fields) {
+      const lbl = box.querySelector('mat-label, label, .mat-form-field-label, .mdc-floating-label');
+      const txt = ((lbl && lbl.textContent) || '').replace(/\\s+/g, ' ').trim();
+      if (/password|pass\\b/i.test(txt)) {
+        const inp = box.querySelector('input');
+        if (isElementVisible(inp)) return inp;
+      }
+    }
+    return null;
+  }
+
+  function findVisibleUsernameInput(passInput) {
+    const allInputs = Array.from(
+      document.querySelectorAll('input:not([type="password"]):not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"])')
+    ).filter(isElementVisible);
+
+    const byAttr = allInputs.find((inp) => {
+      const hint = (
+        (inp.getAttribute('formcontrolname') || '') + ' ' +
+        (inp.getAttribute('name') || '') + ' ' +
+        (inp.getAttribute('id') || '') + ' ' +
+        (inp.getAttribute('placeholder') || '') + ' ' +
+        (inp.getAttribute('aria-label') || '')
+      ).trim();
+      return /user|login\\s*id|uname|email/i.test(hint);
+    });
+    if (byAttr) return byAttr;
+
+    const fields = document.querySelectorAll('mat-form-field, .mat-form-field, .mat-mdc-form-field, .form-group');
+    for (const box of fields) {
+      const lbl = box.querySelector('mat-label, label, .mat-form-field-label, .mdc-floating-label');
+      const txt = ((lbl && lbl.textContent) || '').replace(/\\s+/g, ' ').trim();
+      if (/user\\s*name|user\\s*id|login/i.test(txt)) {
+        const inp = box.querySelector('input:not([type="password"])');
+        if (isElementVisible(inp)) return inp;
+      }
+    }
+
+    if (passInput) {
+      const scope = passInput.closest('form, mat-card, .card, .login-box, .login-container') || document;
+      const scopedInputs = Array.from(
+        scope.querySelectorAll('input:not([type="password"]):not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"])')
+      ).filter(isElementVisible);
+      if (scopedInputs.length > 0) return scopedInputs[0];
+    }
+
+    return allInputs[0] || null;
+  }
+
+  function pickLoginButtonIn(container) {
+    if (!container) return null;
+    const candidates = Array.from(
+      container.querySelectorAll('button, input[type="submit"], [role="button"], a')
+    ).filter(isElementVisible);
+    if (candidates.length === 0) return null;
+
+    const getBtnText = (el) =>
+      (el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || '')
+        .replace(/\\s+/g, ' ')
+        .trim();
+
+    const exact = candidates.find((el) => /^(login|log\\s*in|sign\\s*in)$/i.test(getBtnText(el)));
+    if (exact) return exact;
+
+    const submitType = candidates.find(
+      (el) => el.getAttribute('type') === 'submit' || el.type === 'submit'
+    );
+    if (submitType) return submitType;
+
+    const partial = candidates.find((el) => {
+      const txt = getBtnText(el);
+      return /login|sign\\s*in|submit/i.test(txt) && txt.length < 25;
+    });
+    return partial || null;
+  }
+
+  function findVisibleLoginButton(passInput) {
+    const formScope = passInput && passInput.closest('form');
+    const cardScope = passInput && passInput.closest('mat-card, .card, .login-box, .login-container, .login-card, [class*="login"]');
+    return (
+      pickLoginButtonIn(formScope) ||
+      pickLoginButtonIn(cardScope) ||
+      pickLoginButtonIn(document)
+    );
+  }
+
+  function isLoginScreenVisible() {
+    if (/\\/(login|signin|sign-in|auth)(\\/|\\?|$)/i.test(location.pathname + location.hash)) return true;
+    return Boolean(findVisiblePasswordInput());
+  }
+
+  function resolveCredentialsForCurrentPage() {
+    const currentSlug = getCurrentSpasSlug();
+    if (pendingSyncJob && pendingSyncJob.username && pendingSyncJob.password) {
+      const jobSlug = extractSlugFromUrl(pendingSyncJob.targetUrl);
+      if (!jobSlug || !currentSlug || jobSlug === currentSlug) {
+        return {
+          username: pendingSyncJob.username,
+          password: pendingSyncJob.password,
+          targetUrl: pendingSyncJob.targetUrl || '',
+          fromJob: true,
+        };
+      }
+    }
+
+    const stations = stationCreds && Array.isArray(stationCreds.stations) ? stationCreds.stations : [];
+    if (stations.length > 0) {
+      if (currentSlug) {
+        const bySlug = stations.find(
+          (s) => s && s.username && s.password && extractSlugFromUrl(s.targetUrl) === currentSlug
+        );
+        if (bySlug) {
+          return {
+            username: bySlug.username,
+            password: bySlug.password,
+            targetUrl: bySlug.targetUrl || '',
+            fromJob: false,
+          };
+        }
+      }
+      if (stationCreds.activeCompanyId) {
+        const byActive = stations.find(
+          (s) => s && s.companyId === stationCreds.activeCompanyId && s.username && s.password
+        );
+        if (byActive) {
+          return {
+            username: byActive.username,
+            password: byActive.password,
+            targetUrl: byActive.targetUrl || '',
+            fromJob: false,
+          };
+        }
+      }
+      const fallbackSpas = stations.find(
+        (s) => s && s.username && s.password && String(s.targetUrl || '').toLowerCase().includes('spas.')
+      );
+      if (fallbackSpas) {
+        return {
+          username: fallbackSpas.username,
+          password: fallbackSpas.password,
+          targetUrl: fallbackSpas.targetUrl || '',
+          fromJob: false,
+        };
+      }
+    }
+
+    return null;
+  }
+
+  function resolveSalesRegisterUrl(targetUrlHint) {
+    const currentSlug = getCurrentSpasSlug();
+    let subPath = '/ft/irdcompliance/salesvatregister';
+    const hint = String(targetUrlHint || '').trim();
+    const hintSlug = extractSlugFromUrl(hint);
+    if (/salesvatregister/i.test(hint)) {
+      try {
+        const u = new URL(hint.startsWith('http') ? hint : 'http://' + hint);
+        const parts = u.pathname.split('/').filter(Boolean);
+        const regIdx = parts.findIndex((p) => /ft|irdcompliance|salesvatregister/i.test(p));
+        if (regIdx >= 0) {
+          subPath = '/' + parts.slice(regIdx).join('/');
+        }
+      } catch {}
+    }
+    const resolvedSlug = hintSlug || currentSlug;
+    if (resolvedSlug) {
+      return location.origin + '/' + resolvedSlug + subPath;
+    }
+    if (hint) {
+      const normalized = (hint.startsWith('http') ? hint : 'http://' + hint).replace(/\\/+$/, '');
+      if (/salesvatregister/i.test(normalized)) return normalized;
+      return normalized + subPath;
+    }
+    return '';
+  }
+
+  function applyLoginFieldValue(input, nextVal) {
+    if (!input || !nextVal) return;
+    try {
+      input.click();
+    } catch {}
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focus', { bubbles: true }));
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    if (setter) {
+      setter.call(input, nextVal);
+    } else {
+      input.value = nextVal;
+    }
+    try {
+      input.dispatchEvent(new InputEvent('input', { bubbles: true, data: nextVal, inputType: 'insertText' }));
+    } catch {
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: 'a' }));
+    input.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
+    input.blur();
+  }
+
+  function hasLoginErrorBanner() {
+    const els = document.querySelectorAll('.toast-error, .mat-snack-bar-container, .mdc-snackbar, .alert-danger, [role="alert"]');
+    for (const el of els) {
+      if (!isElementVisible(el)) continue;
+      const t = (el.innerText || el.textContent || '').toLowerCase();
+      if (/invalid|incorrect|wrong|unauthorized|failed|not\\s*found/i.test(t)) return true;
     }
     return false;
   }
 
+  function clearLoginAttemptGuards() {
+    try {
+      const slugKey = getCurrentSpasSlug() || 'default';
+      sessionStorage.removeItem('autovat_spas_login_try_' + slugKey);
+    } catch {}
+  }
+
+  async function tryAutoLoginWithPolling(maxWaitMs) {
+    if (loginInProgress || isSalesRegisterPage()) return false;
+    const creds = resolveCredentialsForCurrentPage();
+    if (!creds || !creds.username || !creds.password) {
+      if (pendingSyncJob && isLoginScreenVisible()) {
+        flashBadge('Add SPAS username/password in Settings', false);
+      }
+      return false;
+    }
+
+    const slugKey = getCurrentSpasSlug() || 'default';
+    const tryStorageKey = 'autovat_spas_login_try_' + slugKey;
+    const navStorageKey = 'autovat_post_login_nav_' + slugKey;
+    const isFreshJob = Boolean(pendingSyncJob && Date.now() - (pendingSyncJob.createdAt || 0) < 45000);
+
+    try {
+      const lastTry = Number(sessionStorage.getItem(tryStorageKey) || '0');
+      if (lastTry && Date.now() - lastTry < 15000 && !isFreshJob) {
+        return false;
+      }
+    } catch {}
+
+    loginInProgress = true;
+    try {
+      const deadline = Date.now() + (maxWaitMs || 12000);
+      while (Date.now() < deadline) {
+        if (isSalesRegisterPage()) return false;
+        if (!isLoginScreenVisible() && !findVisiblePasswordInput()) {
+          await sleep(200);
+          continue;
+        }
+
+        const passInput = findVisiblePasswordInput();
+        const userInput = findVisibleUsernameInput(passInput);
+        if (passInput && userInput) {
+          const latestCreds = resolveCredentialsForCurrentPage() || creds;
+          if (!latestCreds || !latestCreds.username || !latestCreds.password) return false;
+
+          await sleep(150);
+
+          if (!isFreshJob && hasLoginErrorBanner()) {
+            flashBadge('SPAS login failed — check Settings credentials', false);
+            return false;
+          }
+
+          flashBadge('Filling SPAS login...', true);
+          applyLoginFieldValue(userInput, latestCreds.username);
+          await sleep(80);
+          applyLoginFieldValue(passInput, latestCreds.password);
+          await sleep(120);
+
+          // Re-verify in case browser autofill or Angular initialization cleared a field
+          if (userInput.value !== latestCreds.username) {
+            applyLoginFieldValue(userInput, latestCreds.username);
+            await sleep(60);
+          }
+          if (passInput.value !== latestCreds.password) {
+            applyLoginFieldValue(passInput, latestCreds.password);
+            await sleep(80);
+          }
+
+          try {
+            sessionStorage.setItem(tryStorageKey, String(Date.now()));
+            sessionStorage.setItem(
+              navStorageKey,
+              JSON.stringify({
+                ts: Date.now(),
+                targetUrl: latestCreds.targetUrl || '',
+              })
+            );
+          } catch {}
+
+          // Wait briefly for Angular form validation to enable LOGIN button
+          const isBtnDisabled = (btn) =>
+            !btn ||
+            btn.disabled ||
+            btn.hasAttribute('disabled') ||
+            btn.getAttribute('aria-disabled') === 'true' ||
+            btn.classList.contains('mat-button-disabled') ||
+            btn.classList.contains('mat-mdc-button-disabled');
+
+          let loginBtn = findVisibleLoginButton(passInput);
+          const btnDeadline = Date.now() + 2500;
+          while (Date.now() < btnDeadline) {
+            loginBtn = findVisibleLoginButton(passInput);
+            if (loginBtn && !isBtnDisabled(loginBtn)) {
+              break;
+            }
+            if (Date.now() + 1200 > btnDeadline && loginBtn && isBtnDisabled(loginBtn)) {
+              applyLoginFieldValue(userInput, latestCreds.username);
+              applyLoginFieldValue(passInput, latestCreds.password);
+            }
+            await sleep(120);
+          }
+
+          if (loginBtn) {
+            flashBadge('Signing into SPAS...', true);
+            try {
+              loginBtn.scrollIntoView({ block: 'center' });
+            } catch {}
+            try {
+              loginBtn.focus();
+            } catch {}
+            loginBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window }));
+            loginBtn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: window }));
+            loginBtn.click();
+
+            await sleep(900);
+            if (isLoginScreenVisible() && !hasLoginErrorBanner()) {
+              // Fallback if Angular listens to Enter key or ngSubmit / inner label
+              passInput.focus();
+              passInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+              passInput.dispatchEvent(new KeyboardEvent('keypress', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+              passInput.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+
+              const form = passInput.closest('form') || loginBtn.closest('form');
+              if (form && typeof form.requestSubmit === 'function') {
+                try {
+                  form.requestSubmit(loginBtn.type === 'submit' ? loginBtn : undefined);
+                } catch {}
+              } else {
+                const innerTarget = loginBtn.querySelector('.mat-button-wrapper, .mdc-button__label, span') || loginBtn;
+                innerTarget.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+              }
+            }
+            return true;
+          }
+          flashBadge('LOGIN button not found on page', false);
+          return false;
+        }
+        await sleep(200);
+      }
+      return false;
+    } finally {
+      loginInProgress = false;
+    }
+  }
+
+  async function tryNavigateToSalesRegisterAfterLogin() {
+    if (postLoginNavRunning || isSalesRegisterPage() || isLoginScreenVisible()) return false;
+    const slugKey = getCurrentSpasSlug() || 'default';
+    const navStorageKey = 'autovat_post_login_nav_' + slugKey;
+    const navTryKey = 'autovat_spas_nav_try_' + slugKey;
+
+    let navInfo = null;
+    try {
+      const raw = sessionStorage.getItem(navStorageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && Date.now() - (parsed.ts || 0) < 90000) {
+          navInfo = parsed;
+        } else {
+          sessionStorage.removeItem(navStorageKey);
+        }
+      }
+    } catch {}
+
+    if (!pendingSyncJob && !navInfo) return false;
+
+    try {
+      const lastNavTry = Number(sessionStorage.getItem(navTryKey) || '0');
+      if (lastNavTry && Date.now() - lastNavTry < 15000 && !(pendingSyncJob && Date.now() - (pendingSyncJob.createdAt || 0) < 45000)) {
+        return false;
+      }
+    } catch {}
+
+    postLoginNavRunning = true;
+    try {
+      // Wait for post-login app shell / auth storage to settle before navigating
+      const waitEnd = Date.now() + 5000;
+      while (Date.now() < waitEnd) {
+        if (isSalesRegisterPage()) return true;
+        if (isLoginScreenVisible()) return false;
+        const shell = document.querySelector('aside, nav, .sidebar, mat-sidenav, .main-panel, a[href*="salesvatregister" i]');
+        if (shell) break;
+        await sleep(250);
+      }
+
+      await sleep(350);
+      if (isSalesRegisterPage() || isLoginScreenVisible()) return false;
+
+      const targetRegUrl = resolveSalesRegisterUrl(
+        (pendingSyncJob && pendingSyncJob.targetUrl) || (navInfo && navInfo.targetUrl) || ''
+      );
+
+      try {
+        sessionStorage.setItem(navTryKey, String(Date.now()));
+        sessionStorage.removeItem(navStorageKey);
+      } catch {}
+
+      const navLink = Array.from(document.querySelectorAll('a[href*="salesvatregister" i]')).find(isElementVisible);
+      if (navLink) {
+        flashBadge('Opening Sales VAT Register...', true);
+        navLink.click();
+        return true;
+      }
+
+      if (targetRegUrl) {
+        flashBadge('Opening Sales VAT Register...', true);
+        window.location.assign(targetRegUrl);
+        return true;
+      }
+      return false;
+    } finally {
+      postLoginNavRunning = false;
+    }
+  }
+
   async function executePendingSyncJob() {
     if (!pendingSyncJob || syncJobRunning) return;
-    if (Date.now() - (pendingSyncJob.createdAt || 0) > 120000) {
+    if (Date.now() - (pendingSyncJob.createdAt || 0) > 180000) {
       pendingSyncJob = null;
       return;
     }
@@ -873,14 +1319,40 @@ export function getSpasExtensionFiles(): Record<string, string> {
         ensureBadge();
       }
 
-      // Check if SPAS login screen is visible first
-      if (!isSalesRegisterPage()) {
-        await tryAutoLoginIfOnLoginScreen(pendingSyncJob);
+      const jobSlug = extractSlugFromUrl(pendingSyncJob.targetUrl);
+      const curSlug = getCurrentSpasSlug();
+      if (jobSlug && curSlug && jobSlug !== curSlug) {
+        const dest = resolveSalesRegisterUrl(pendingSyncJob.targetUrl);
+        if (dest && location.href !== dest) {
+          flashBadge('Opening ' + jobSlug + '...', true);
+          window.location.assign(dest);
+          return;
+        }
+        flashBadge('Wrong SPAS station open (' + curSlug + ' != ' + jobSlug + ')', false);
         return;
       }
 
-      // Poll until Sales VAT Register filter inputs mount in Angular
-      for (let i = 0; i < 30; i++) {
+      if (!isSalesRegisterPage()) {
+        if (isLoginScreenVisible()) {
+          await tryAutoLoginWithPolling(12000);
+        } else {
+          await tryNavigateToSalesRegisterAfterLogin();
+        }
+        return;
+      }
+
+      clearLoginAttemptGuards();
+
+      // Poll until Sales VAT Register filter inputs mount in Angular — abort immediately if redirected to login
+      for (let i = 0; i < 60; i++) {
+        if (isLoginScreenVisible()) {
+          await tryAutoLoginWithPolling(12000);
+          return;
+        }
+        if (!isSalesRegisterPage()) {
+          await tryNavigateToSalesRegisterAfterLogin();
+          return;
+        }
         const startInput = findDateInput(/starting\\s*date|from\\s*date/i);
         const endInput = findDateInput(/ending\\s*date|to\\s*date/i);
         if (startInput && endInput) {
@@ -890,7 +1362,7 @@ export function getSpasExtensionFiles(): Record<string, string> {
           await runSpasAutoFill(true, jobRef.autoDownloadItemwise !== false);
           return;
         }
-        await sleep(400);
+        await sleep(200);
       }
     } finally {
       syncJobRunning = false;
@@ -902,7 +1374,16 @@ export function getSpasExtensionFiles(): Record<string, string> {
       executePendingSyncJob();
       return;
     }
-    if (!isSalesRegisterPage()) return;
+    if (isLoginScreenVisible()) {
+      tryAutoLoginWithPolling(12000);
+      return;
+    }
+    if (!isSalesRegisterPage()) {
+      clearLoginAttemptGuards();
+      tryNavigateToSalesRegisterAfterLogin();
+      return;
+    }
+    clearLoginAttemptGuards();
     let attempts = 0;
     const timer = setInterval(async () => {
       attempts++;
@@ -920,6 +1401,12 @@ export function getSpasExtensionFiles(): Record<string, string> {
 
   window.addEventListener('message', function (event) {
     if (event.source !== window || !event.data) return;
+    if (event.data.__autovatStationCreds) {
+      stationCreds = event.data.__autovatStationCreds;
+      if (isLoginScreenVisible() && !loginInProgress) {
+        tryAutoLoginWithPolling(12000);
+      }
+    }
     if (event.data.__autovatFyConfig) {
       activeFyConfig = event.data.__autovatFyConfig;
       ensureBadge();
@@ -932,8 +1419,14 @@ export function getSpasExtensionFiles(): Record<string, string> {
       }
     }
     if (event.data.__autovatSyncJob) {
-      pendingSyncJob = event.data.__autovatSyncJob;
-      loginAttemptedForJob = false;
+      const incomingJob = event.data.__autovatSyncJob;
+      const incomingKey = String(incomingJob.createdAt || '') + '|' + String(incomingJob.targetUrl || '');
+      if (incomingKey === lastHandledJobKey && (pendingSyncJob || syncJobRunning || loginInProgress)) {
+        return;
+      }
+      lastHandledJobKey = incomingKey;
+      pendingSyncJob = incomingJob;
+      clearLoginAttemptGuards();
       executePendingSyncJob();
     }
     if (event.data.__autovatRequestReturnRefs) {
@@ -949,19 +1442,25 @@ export function getSpasExtensionFiles(): Record<string, string> {
     }
   });
 
-  // Watch Angular SPA navigation inside SPAS
+  // Watch Angular SPA navigation inside SPAS (handles login -> dashboard -> salesvatregister transitions)
   let lastSeenHref = location.href;
   setInterval(() => {
     if (location.href !== lastSeenHref) {
       lastSeenHref = location.href;
       ensureBadge();
       scheduleAutoFillOnPage();
+    } else if (pendingSyncJob && !syncJobRunning && !loginInProgress && !postLoginNavRunning && !isSalesRegisterPage()) {
+      executePendingSyncJob();
     }
-  }, 800);
+  }, 500);
 
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', scheduleAutoFillOnPage);
+    document.addEventListener('DOMContentLoaded', function () {
+      window.postMessage({ __autovatRequestRelayState: true }, '*');
+      scheduleAutoFillOnPage();
+    });
   } else {
+    window.postMessage({ __autovatRequestRelayState: true }, '*');
     scheduleAutoFillOnPage();
   }
 
@@ -1161,19 +1660,44 @@ function pushSyncJobToPage(job) {
   window.postMessage({ __autovatSyncJob: job }, '*');
 }
 
-try {
-  chrome.storage.local.get(['autovatFyConfig', 'autovatPendingSyncJob'], function (res) {
-    if (res && res.autovatFyConfig) {
-      pushFyConfigToPage(res.autovatFyConfig, false, false);
-    }
-    if (res && res.autovatPendingSyncJob) {
-      pushSyncJobToPage(res.autovatPendingSyncJob);
-    }
-  });
+function pushCredsToPage(creds) {
+  if (!creds) return;
+  window.postMessage({ __autovatStationCreds: creds }, '*');
+}
 
+function pullAndPushRelayState() {
+  try {
+    chrome.runtime.sendMessage({ type: 'AUTOVAT_GET_RELAY_STATE' }, function (res) {
+      if (chrome.runtime.lastError || !res) return;
+      if (res.autovatStationCredentials) {
+        pushCredsToPage(res.autovatStationCredentials);
+      }
+      if (res.autovatFyConfig) {
+        pushFyConfigToPage(res.autovatFyConfig, false, false);
+      }
+      if (res.autovatPendingSyncJob) {
+        pushSyncJobToPage(res.autovatPendingSyncJob);
+      }
+    });
+  } catch {}
+}
+
+pullAndPushRelayState();
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', pullAndPushRelayState);
+}
+
+try {
   chrome.storage.onChanged.addListener(function (changes, areaName) {
-    if (areaName === 'local' && changes.autovatFyConfig && changes.autovatFyConfig.newValue) {
+    if (areaName !== 'local') return;
+    if (changes.autovatStationCredentials && changes.autovatStationCredentials.newValue) {
+      pushCredsToPage(changes.autovatStationCredentials.newValue);
+    }
+    if (changes.autovatFyConfig && changes.autovatFyConfig.newValue) {
       pushFyConfigToPage(changes.autovatFyConfig.newValue, false, false);
+    }
+    if (changes.autovatPendingSyncJob && changes.autovatPendingSyncJob.newValue) {
+      pullAndPushRelayState();
     }
   });
 
@@ -1211,6 +1735,10 @@ try {
 
 window.addEventListener('message', function (event) {
   if (event.source !== window || !event.data) return;
+  if (event.data.__autovatRequestRelayState) {
+    pullAndPushRelayState();
+    return;
+  }
   if (event.data.__autovatClearSyncJob) {
     try {
       chrome.runtime.sendMessage({ type: 'AUTOVAT_CLEAR_SYNC_JOB' });
@@ -1244,6 +1772,7 @@ window.addEventListener('message', function (event) {
 const STORAGE_KEY = 'autovatPendingDownloads';
 const FY_CONFIG_KEY = 'autovatFyConfig';
 const SYNC_JOB_KEY = 'autovatPendingSyncJob';
+const CREDENTIALS_KEY = 'autovatStationCredentials';
 const APP_URL_PATTERNS = [
   'https://*.run.app/*',
   'https://*.ai.studio/*',
@@ -1332,69 +1861,90 @@ async function broadcastFyToSpasTabs(config, triggerNow, triggerDownloadItemwise
   }
 }
 
+function buildSalesRegisterUrl(rawUrl, overrideOrigin) {
+  try {
+    const u = new URL(String(rawUrl).startsWith('http') ? rawUrl : 'http://' + rawUrl);
+    const origin = overrideOrigin || u.origin;
+    const parts = u.pathname.split('/').filter(Boolean);
+    const slug = parts[0] || '';
+    if (/salesvatregister/i.test(u.pathname)) {
+      return origin + u.pathname;
+    }
+    if (u.hostname.includes('spas.taradigitalsolution.com.np') && slug) {
+      return origin + '/' + slug + '/ft/irdcompliance/salesvatregister';
+    }
+    return origin + u.pathname;
+  } catch {
+    return String(rawUrl || '');
+  }
+}
+
+function isJobForTab(job, tabId) {
+  if (!job || !job.targetUrl) return false;
+  if (Date.now() - (job.createdAt || 0) > 180000) return false;
+  if (job.targetTabId && tabId) {
+    return job.targetTabId === tabId;
+  }
+  return true;
+}
+
 async function startSpasItemwiseSync(job) {
   if (!job || !job.targetUrl) return;
-  const enrichedJob = {
-    ...job,
-    autoDownloadItemwise: true,
-    createdAt: Date.now(),
-  };
-
   if (job.fyConfig) {
     await chrome.storage.local.set({ [FY_CONFIG_KEY]: job.fyConfig });
   }
-  await chrome.storage.local.set({ [SYNC_JOB_KEY]: enrichedJob });
+  await chrome.storage.local.remove(SYNC_JOB_KEY);
 
-  // Extract company context slug e.g. phatkeshworioilstoreui
-  let slug = '';
-  try {
-    const u = new URL(job.targetUrl.startsWith('http') ? job.targetUrl : 'http://' + job.targetUrl);
-    slug = (u.pathname.split('/').filter(Boolean)[0] || '').toLowerCase();
-  } catch {}
-
-  const spasTabs = await chrome.tabs.query({ url: SPAS_URL_PATTERNS });
-  const matchedTab =
-    (slug && spasTabs.find((t) => t.url && t.url.toLowerCase().includes('/' + slug))) ||
-    spasTabs[0];
-
-  if (matchedTab && matchedTab.id) {
+  const destUrl = buildSalesRegisterUrl(job.targetUrl);
+  const createdTab = await chrome.tabs.create({ url: destUrl, active: true });
+  if (createdTab && createdTab.windowId) {
     try {
-      if (matchedTab.windowId) {
-        await chrome.windows.update(matchedTab.windowId, { focused: true });
-      }
-      await chrome.tabs.update(matchedTab.id, { active: true });
-      const currentUrl = (matchedTab.url || '').toLowerCase();
-      if (!currentUrl.includes('salesvatregister')) {
-        const destUrl = job.targetUrl.startsWith('http') ? job.targetUrl : 'http://' + job.targetUrl;
-        await chrome.tabs.update(matchedTab.id, { url: destUrl });
-      } else {
-        try {
-          await chrome.tabs.sendMessage(matchedTab.id, { type: 'AUTOVAT_RUN_SYNC_JOB', job: enrichedJob });
-        } catch {
-          // Stale SPAS tab after extension reload — reload so relay & hook run queued job immediately
-          await chrome.tabs.reload(matchedTab.id);
-        }
-      }
-      return;
+      await chrome.windows.update(createdTab.windowId, { focused: true });
     } catch {}
   }
 
-  const destUrl = job.targetUrl.startsWith('http') ? job.targetUrl : 'http://' + job.targetUrl;
-  await chrome.tabs.create({ url: destUrl, active: true });
+  const enrichedJob = {
+    ...job,
+    targetTabId: createdTab && createdTab.id ? createdTab.id : undefined,
+    autoDownloadItemwise: true,
+    createdAt: Date.now(),
+  };
+  await chrome.storage.local.set({ [SYNC_JOB_KEY]: enrichedJob });
+
+  if (createdTab && createdTab.id) {
+    const targetId = createdTab.id;
+    const onUpdated = (tabId, changeInfo) => {
+      if (tabId !== targetId || changeInfo.status !== 'complete') return;
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      chrome.tabs.sendMessage(targetId, { type: 'AUTOVAT_RUN_SYNC_JOB', job: enrichedJob }).catch(() => {});
+    };
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    setTimeout(() => {
+      try {
+        chrome.tabs.onUpdated.removeListener(onUpdated);
+      } catch {}
+    }, 30000);
+  }
 }
 
-async function enqueueAndBroadcast(item) {
+async function enqueueAndBroadcast(item, senderTabId) {
   if (!item || !item.dataUrl) return;
   if (isRecentDuplicate(item.fileName, item.size)) return;
 
-  const res = await chrome.storage.local.get(STORAGE_KEY);
+  const res = await chrome.storage.local.get([STORAGE_KEY, SYNC_JOB_KEY]);
   const list = Array.isArray(res[STORAGE_KEY]) ? res[STORAGE_KEY] : [];
   const nextList = [item, ...list].slice(0, 15);
-  await chrome.storage.local.set({
+  const pendingJob = res[SYNC_JOB_KEY];
+  const shouldClearJob =
+    !pendingJob || !pendingJob.targetTabId || !senderTabId || pendingJob.targetTabId === senderTabId;
+  const payload = {
     [STORAGE_KEY]: nextList,
-    [SYNC_JOB_KEY]: null,
     autovatLastCapture: { fileName: item.fileName, sourceUrl: item.sourceUrl, capturedAt: item.capturedAt },
-  });
+  };
+  if (shouldClearJob) {
+    payload[SYNC_JOB_KEY] = null;
+  }
+  await chrome.storage.local.set(payload);
   await updateBadgeCount();
   await deliverAndFocusAutoVatTab(item);
 }
@@ -1403,13 +1953,34 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg) return;
 
   if (msg.type === 'SPAS_CAPTURED_FILE' && msg.payload) {
-    enqueueAndBroadcast(msg.payload).then(() => sendResponse({ ok: true }));
+    const senderTabId = sender && sender.tab ? sender.tab.id : undefined;
+    enqueueAndBroadcast(msg.payload, senderTabId).then(() => sendResponse({ ok: true }));
+    return true;
+  }
+
+  if (msg.type === 'AUTOVAT_GET_RELAY_STATE') {
+    chrome.storage.local.get([FY_CONFIG_KEY, SYNC_JOB_KEY, CREDENTIALS_KEY]).then((res) => {
+      const senderTabId = sender && sender.tab ? sender.tab.id : undefined;
+      const rawJob = res ? res[SYNC_JOB_KEY] : null;
+      sendResponse({
+        autovatStationCredentials: res ? res[CREDENTIALS_KEY] || null : null,
+        autovatFyConfig: res ? res[FY_CONFIG_KEY] || null : null,
+        autovatPendingSyncJob: isJobForTab(rawJob, senderTabId) ? rawJob : null,
+      });
+    });
     return true;
   }
 
   if (msg.type === 'AUTOVAT_SAVE_FY_CONFIG' && msg.config) {
     chrome.storage.local.set({ [FY_CONFIG_KEY]: msg.config }).then(async () => {
       await broadcastFyToSpasTabs(msg.config, false, false);
+      sendResponse({ ok: true });
+    });
+    return true;
+  }
+
+  if (msg.type === 'AUTOVAT_SAVE_CREDENTIALS' && msg.credentials) {
+    chrome.storage.local.set({ [CREDENTIALS_KEY]: msg.credentials }).then(() => {
       sendResponse({ ok: true });
     });
     return true;
@@ -1422,7 +1993,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === 'AUTOVAT_CLEAR_SYNC_JOB') {
-    chrome.storage.local.remove(SYNC_JOB_KEY).then(() => sendResponse({ ok: true }));
+    chrome.storage.local.get(SYNC_JOB_KEY).then(async (res) => {
+      const rawJob = res ? res[SYNC_JOB_KEY] : null;
+      const senderTabId = sender && sender.tab ? sender.tab.id : undefined;
+      if (!rawJob || !rawJob.targetTabId || !senderTabId || rawJob.targetTabId === senderTabId) {
+        await chrome.storage.local.remove(SYNC_JOB_KEY);
+      }
+      sendResponse({ ok: true });
+    });
     return true;
   }
 
@@ -1529,16 +2107,28 @@ chrome.downloads.onChanged.addListener(async (delta) => {
     }
     const dataUrl = 'data:application/vnd.ms-excel;base64,' + btoa(bin);
 
-    await enqueueAndBroadcast({
-      captureId: 'dl-' + dl.id + '-' + Date.now(),
-      fileName: rawName || 'DetailSalesVatRegister.xls',
-      mimeType: dl.mime || 'application/vnd.ms-excel',
-      size: bytes.length,
-      sourceUrl: refUrl,
-      hintCompanyName: '',
-      dataUrl,
-      capturedAt: Date.now(),
-    });
+    let sourceUrlWithSlug = refUrl;
+    let dlTabId = typeof dl.tabId === 'number' && dl.tabId >= 0 ? dl.tabId : undefined;
+    if (dlTabId !== undefined) {
+      try {
+        const dlTab = await chrome.tabs.get(dlTabId);
+        if (dlTab && dlTab.url) sourceUrlWithSlug = dlTab.url;
+      } catch {}
+    }
+
+    await enqueueAndBroadcast(
+      {
+        captureId: 'dl-' + dl.id + '-' + Date.now(),
+        fileName: rawName || 'DetailSalesVatRegister.xls',
+        mimeType: dl.mime || 'application/vnd.ms-excel',
+        size: bytes.length,
+        sourceUrl: sourceUrlWithSlug,
+        hintCompanyName: '',
+        dataUrl,
+        capturedAt: Date.now(),
+      },
+      dlTabId
+    );
   } catch {
     // Blob downloads are already captured by spas-page-hook.js
   }
@@ -1591,12 +2181,18 @@ chrome.downloads.onChanged.addListener(async (delta) => {
         chrome.runtime.sendMessage({ type: 'AUTOVAT_ACK_CAPTURE', captureId: event.data.captureId });
       } catch {}
     } else if (event.data.type === 'AUTOVAT_APP_READY') {
-      window.postMessage({ type: 'AUTOVAT_EXTENSION_HELLO', version: '2.2.5' }, '*');
+      window.postMessage({ type: 'AUTOVAT_EXTENSION_HELLO', version: '2.2.9' }, '*');
       pullPending(true);
     } else if (event.data.type === 'AUTOVAT_FY_CONFIG' && event.data.config) {
       try {
         if (chrome.runtime && chrome.runtime.id) {
           chrome.runtime.sendMessage({ type: 'AUTOVAT_SAVE_FY_CONFIG', config: event.data.config });
+        }
+      } catch {}
+    } else if (event.data.type === 'AUTOVAT_SAVE_CREDENTIALS' && event.data.payload) {
+      try {
+        if (chrome.runtime && chrome.runtime.id) {
+          chrome.runtime.sendMessage({ type: 'AUTOVAT_SAVE_CREDENTIALS', credentials: event.data.payload });
         }
       } catch {}
     } else if (event.data.type === 'AUTOVAT_START_SPAS_SYNC' && event.data.payload) {
@@ -1638,7 +2234,7 @@ chrome.downloads.onChanged.addListener(async (delta) => {
     } catch {}
   }
 
-  window.postMessage({ type: 'AUTOVAT_EXTENSION_HELLO', version: '2.2.5' }, '*');
+  window.postMessage({ type: 'AUTOVAT_EXTENSION_HELLO', version: '2.2.9' }, '*');
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) pullPending(false);
   });

@@ -64,6 +64,12 @@ export const ImportSalesModal: React.FC<ImportSalesModalProps> = ({
   const [showAllPreview, setShowAllPreview] = useState(false);
 
   useEffect(() => {
+    if (isOpen && !pendingSpasReview) {
+      setImportMode('merge');
+    }
+  }, [isOpen, pendingSpasReview]);
+
+  useEffect(() => {
     if (pendingSpasReview) {
       setError(pendingSpasReview.error || null);
       setFyWarning(pendingSpasReview.warning || null);

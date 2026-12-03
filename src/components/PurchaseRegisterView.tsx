@@ -18,9 +18,10 @@ import {
   AlertTriangle,
   RefreshCw,
   Globe,
+  Clock,
 } from 'lucide-react';
 import { exportPurchaseRegisterToExcel, compareBillNumbersChronologically } from '../utils/storageAndExport';
-import { formatRegisterDualDates } from '../utils/nepalCalendar';
+import { formatRegisterDualDates, getFiscalYearAdBounds, mapAdDateToBs } from '../utils/nepalCalendar';
 import {
   groupRowsByInvoice,
   groupRowsByMonth,
@@ -35,9 +36,13 @@ interface PurchaseRegisterViewProps {
   company: Company;
   records: PurchaseRecord[];
   fiscalYear: string;
+  dateRange: { startAd: string; endAd: string };
+  onDateRangeChange: (next: { startAd: string; endAd: string }) => void;
+  onResetDateRange?: () => void;
   onOpenNocSync: () => void;
   onOpenManualEntry: () => void;
   onOpenImportModal: () => void;
+  lastSyncedAt?: number;
   onDeleteRecord: (id: string) => void;
   onClearAll: () => void;
 }
@@ -46,9 +51,13 @@ export const PurchaseRegisterView: React.FC<PurchaseRegisterViewProps> = ({
   company,
   records,
   fiscalYear,
+  dateRange,
+  onDateRangeChange,
+  onResetDateRange,
   onOpenNocSync,
   onOpenManualEntry,
   onOpenImportModal,
+  lastSyncedAt = 0,
   onClearAll,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
@@ -112,10 +121,54 @@ export const PurchaseRegisterView: React.FC<PurchaseRegisterViewProps> = ({
     setSortDir('desc');
   };
 
-  // Distinct filter values derived from the dataset
+  const fyBounds = getFiscalYearAdBounds(fiscalYear);
+  const effectiveStartAd = dateRange.startAd || fyBounds.startAd;
+  const effectiveEndAd =
+    (dateRange.endAd || fyBounds.endAd) >= effectiveStartAd
+      ? dateRange.endAd || fyBounds.endAd
+      : effectiveStartAd;
+  const bsStartInfo = mapAdDateToBs(effectiveStartAd);
+  const bsEndInfo = mapAdDateToBs(effectiveEndAd);
+  const isFullFyRange =
+    effectiveStartAd === fyBounds.startAd &&
+    (effectiveEndAd === fyBounds.endAd || effectiveEndAd === fyBounds.adEndFull);
+  const rangeBadgeLabel = isFullFyRange
+    ? `Full ${fiscalYear.replace(/\s*\(.*\)/, '')}`
+    : bsStartInfo.bsMonthFormatted === bsEndInfo.bsMonthFormatted
+    ? bsStartInfo.monthName
+    : 'Custom Range';
+
+  const handleStartDateInput = (nextStart: string) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(nextStart)) return;
+    onDateRangeChange({
+      startAd: nextStart,
+      endAd: nextStart > effectiveEndAd ? nextStart : effectiveEndAd,
+    });
+  };
+
+  const handleEndDateInput = (nextEnd: string) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(nextEnd)) return;
+    onDateRangeChange({
+      startAd: nextEnd < effectiveStartAd ? nextEnd : effectiveStartAd,
+      endAd: nextEnd,
+    });
+  };
+
+  // Scope records to selected AD date range
+  const dateScopedRecords = React.useMemo(() => {
+    return records.filter((rec) => {
+      const dual = formatRegisterDualDates(rec.nepaliDate, rec.date);
+      if (!dual.ad) return true;
+      if (effectiveStartAd && dual.ad < effectiveStartAd) return false;
+      if (effectiveEndAd && dual.ad > effectiveEndAd) return false;
+      return true;
+    });
+  }, [records, effectiveStartAd, effectiveEndAd]);
+
+  // Distinct filter values derived from the date-scoped dataset
   const uniqueSuppliers = React.useMemo(() => {
     const counts: Record<string, number> = {};
-    records.forEach((r) => {
+    dateScopedRecords.forEach((r) => {
       const s = r.supplier || 'Nepal Oil Corporation';
       counts[s] = (counts[s] || 0) + 1;
     });
@@ -124,11 +177,11 @@ export const PurchaseRegisterView: React.FC<PurchaseRegisterViewProps> = ({
       label: val,
       count,
     }));
-  }, [records]);
+  }, [dateScopedRecords]);
 
   const uniquePans = React.useMemo(() => {
     const counts: Record<string, number> = {};
-    records.forEach((r) => {
+    dateScopedRecords.forEach((r) => {
       const p = r.pan || 'No PAN';
       counts[p] = (counts[p] || 0) + 1;
     });
@@ -137,11 +190,11 @@ export const PurchaseRegisterView: React.FC<PurchaseRegisterViewProps> = ({
       label: val,
       count,
     }));
-  }, [records]);
+  }, [dateScopedRecords]);
 
   const uniqueProducts = React.useMemo(() => {
     const counts: Record<string, number> = {};
-    records.forEach((r) => {
+    dateScopedRecords.forEach((r) => {
       const p = r.product || 'Other';
       counts[p] = (counts[p] || 0) + 1;
     });
@@ -155,12 +208,12 @@ export const PurchaseRegisterView: React.FC<PurchaseRegisterViewProps> = ({
         const rankDiff = getProductOrderRank(a.value) - getProductOrderRank(b.value);
         return rankDiff !== 0 ? rankDiff : a.value.localeCompare(b.value);
       });
-  }, [records]);
+  }, [dateScopedRecords]);
 
   // Filtered & Sorted records
   const filteredRecords = React.useMemo(() => {
     const hasExplicitProductFilter = Boolean(columnFilters.product && columnFilters.product.size > 0);
-    let result = records.filter((rec) => {
+    let result = dateScopedRecords.filter((rec) => {
       const isReturn = Boolean(rec.isDebitNote || rec.taxableAmount < 0);
       if (!showReturnsInTable && isReturn) return false;
 
@@ -248,7 +301,7 @@ export const PurchaseRegisterView: React.FC<PurchaseRegisterViewProps> = ({
     }
 
     return result;
-  }, [records, activeSubTab, showReturnsInTable, searchTerm, columnFilters, sortKey, sortDir]);
+  }, [dateScopedRecords, activeSubTab, showReturnsInTable, searchTerm, columnFilters, sortKey, sortDir]);
 
   // Subtotals for filtered records (Net: regular purchases minus purchase returns/debit notes)
   const totalsQuantity = filteredRecords.reduce(
@@ -259,9 +312,9 @@ export const PurchaseRegisterView: React.FC<PurchaseRegisterViewProps> = ({
   const totalsVat = filteredRecords.reduce((s, r) => s + r.vatAmount, 0);
   const totalsGross = totalsTaxable + totalsVat;
 
-  // Dynamic calculation strictly from actual uploaded/entered purchase records
-  const regularPurchases = records.filter((r) => !r.isDebitNote && r.taxableAmount >= 0);
-  const debitNotes = records.filter((r) => Boolean(r.isDebitNote || r.taxableAmount < 0));
+  // Dynamic calculation strictly from actual uploaded/entered purchase records in selected date range
+  const regularPurchases = dateScopedRecords.filter((r) => !r.isDebitNote && r.taxableAmount >= 0);
+  const debitNotes = dateScopedRecords.filter((r) => Boolean(r.isDebitNote || r.taxableAmount < 0));
 
   const grossTaxablePurchases = regularPurchases.reduce((s, r) => s + r.taxableAmount, 0);
   const grossReturns = debitNotes.reduce((s, r) => s + Math.abs(r.taxableAmount), 0);
@@ -285,7 +338,7 @@ export const PurchaseRegisterView: React.FC<PurchaseRegisterViewProps> = ({
   const petrolVolume = petrolPurchaseVol;
   const petrolNet = petrolPurchaseVol - petrolReturnVol;
 
-  const tablePool = showReturnsInTable ? records : regularPurchases;
+  const tablePool = showReturnsInTable ? dateScopedRecords : regularPurchases;
   const fuelPurchasesCount = tablePool.filter((r) => {
     const prodUpper = (r.product || '').trim().toUpperCase();
     return (
@@ -338,8 +391,21 @@ export const PurchaseRegisterView: React.FC<PurchaseRegisterViewProps> = ({
       prodUpper === 'MS' ||
       prodUpper === 'HSD';
 
-    if (row.productDetail && row.productDetail.trim().toLowerCase() !== row.product.toLowerCase()) {
-      return row.productDetail.trim();
+    const detail = (row.productDetail || '').trim();
+    const isRedundantFuelDetail = (() => {
+      if (!detail) return true;
+      if (detail.toLowerCase() === (row.product || '').trim().toLowerCase()) return true;
+      if (!isFuel) return false;
+      const isDiesel = prodUpper === 'DIESEL' || prodUpper === 'HSD';
+      const tokens = detail.toUpperCase().split(/[\s\-/()·]+/).filter(Boolean);
+      const allowed = isDiesel
+        ? new Set(['DIESEL', 'HSD', 'BS', 'VI', 'IV'])
+        : new Set(['PETROL', 'MS', 'BS', 'VI', 'IV']);
+      return tokens.length > 0 && tokens.every((t) => allowed.has(t));
+    })();
+
+    if (!isRedundantFuelDetail) {
+      return detail;
     }
     if (!isFuel) {
       if (row.notes && row.notes.trim()) {
@@ -457,31 +523,62 @@ export const PurchaseRegisterView: React.FC<PurchaseRegisterViewProps> = ({
           <span className="font-bold text-slate-700 dark:text-slate-300 uppercase tracking-tight">
             DATE RANGE (AD):
           </span>
-          <div className="flex items-center gap-1.5 font-mono font-bold text-slate-900 dark:text-white bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1">
-            <span>2026-07-17</span>
-            <Calendar className="w-3.5 h-3.5 text-slate-400" />
-          </div>
+          <label className="flex items-center gap-1.5 font-mono font-bold text-slate-900 dark:text-white bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1 focus-within:border-sky-500 transition cursor-pointer">
+            <input
+              type="date"
+              value={effectiveStartAd}
+              max={effectiveEndAd}
+              onChange={(e) => handleStartDateInput(e.target.value)}
+              aria-label="Start Date (AD)"
+              className="bg-transparent font-mono font-bold text-xs text-slate-900 dark:text-white focus:outline-none cursor-pointer"
+            />
+          </label>
           <span className="text-slate-400">-</span>
-          <div className="flex items-center gap-1.5 font-mono font-bold text-slate-900 dark:text-white bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1">
-            <span>2027-07-16</span>
-            <Calendar className="w-3.5 h-3.5 text-slate-400" />
-          </div>
+          <label className="flex items-center gap-1.5 font-mono font-bold text-slate-900 dark:text-white bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1 focus-within:border-sky-500 transition cursor-pointer">
+            <input
+              type="date"
+              value={effectiveEndAd}
+              min={effectiveStartAd}
+              onChange={(e) => handleEndDateInput(e.target.value)}
+              aria-label="End Date (AD)"
+              className="bg-transparent font-mono font-bold text-xs text-slate-900 dark:text-white focus:outline-none cursor-pointer"
+            />
+          </label>
 
           <div className="h-4 w-px bg-slate-200 dark:bg-slate-700 mx-1 hidden sm:block" />
 
           <span className="text-slate-500 font-semibold">BS:</span>
           <button
+            type="button"
             onClick={() => setIsCalendarModalOpen(true)}
             title="Click to view official 12-month BS ↔ AD conversion table"
             className="flex items-center gap-1.5 font-mono text-slate-800 dark:text-slate-200 bg-slate-50 hover:bg-slate-100 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1 font-bold transition cursor-pointer group"
           >
-            <span>2083.04.01 - 2084.03.32</span>
+            <span>{bsStartInfo.bsDate} - {bsEndInfo.bsDate}</span>
             <Calendar className="w-3.5 h-3.5 text-indigo-500 group-hover:scale-110 transition-transform" />
           </button>
 
-          <span className="text-[10px] text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 px-2 py-0.5 rounded font-bold">
-            Full FY 2083-084
+          <span
+            className={`text-[10px] px-2 py-0.5 rounded font-bold border ${
+              isFullFyRange
+                ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-800'
+                : 'text-sky-700 dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 border-sky-200 dark:border-sky-800'
+            }`}
+          >
+            {rangeBadgeLabel}
           </span>
+
+          {!isFullFyRange && onResetDateRange && (
+            <button
+              type="button"
+              onClick={onResetDateRange}
+              title="Reset date range to full Fiscal Year"
+              className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-0.5 cursor-pointer"
+            >
+              <X className="w-3 h-3" />
+              <span>Reset</span>
+            </button>
+          )}
         </div>
 
         {/* Action Buttons: Sync NOC, Import, Export, Invoices/Month/Supplier, Grouped */}
@@ -489,7 +586,7 @@ export const PurchaseRegisterView: React.FC<PurchaseRegisterViewProps> = ({
           <button
             type="button"
             onClick={onOpenNocSync}
-            title={`Sync ${fiscalYear} purchases from NOC Dealer Portal`}
+            title={`Sync ${fiscalYear} purchases from NOC Dealer Portal (${bsStartInfo.bsDate} → ${bsEndInfo.bsDate} / ${effectiveStartAd} → ${effectiveEndAd})`}
             className="flex items-center gap-1.5 bg-sky-600 hover:bg-sky-700 text-white px-3.5 py-1.5 rounded-xl text-xs font-bold transition shadow-xs cursor-pointer"
           >
             <RefreshCw className="w-3.5 h-3.5" />
@@ -572,6 +669,24 @@ export const PurchaseRegisterView: React.FC<PurchaseRegisterViewProps> = ({
             <Layers className="w-3.5 h-3.5" />
             <span>Grouped</span>
           </button>
+        </div>
+
+        <div className="w-full pt-2 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+          <div className="flex items-center gap-1.5">
+            <Clock className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+            <span>Last Synced:</span>
+            <span className="font-semibold text-slate-700 dark:text-slate-200 font-mono">
+              {lastSyncedAt > 0
+                ? new Date(lastSyncedAt).toLocaleString('en-US', {
+                    year: 'numeric',
+                    month: 'short',
+                    day: 'numeric',
+                    hour: 'numeric',
+                    minute: '2-digit',
+                  })
+                : 'Not synced yet'}
+            </span>
+          </div>
         </div>
       </div>
 
@@ -691,7 +806,12 @@ export const PurchaseRegisterView: React.FC<PurchaseRegisterViewProps> = ({
       </div>
 
       {activeSubTab === 'noc_portal' ? (
-        <NocPortalTabView company={company} fiscalYear={fiscalYear} />
+        <NocPortalTabView
+          company={company}
+          fiscalYear={fiscalYear}
+          dateRange={{ startAd: effectiveStartAd, endAd: effectiveEndAd }}
+          onDateRangeChange={onDateRangeChange}
+        />
       ) : (
       /* Main High-Density Data Table */
       <div className="bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl shadow-xs overflow-hidden">

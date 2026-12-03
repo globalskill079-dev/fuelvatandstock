@@ -26,18 +26,28 @@ import {
 interface NocPortalTabViewProps {
   company: Company;
   fiscalYear: string;
+  dateRange?: { startAd: string; endAd: string };
+  onDateRangeChange?: (next: { startAd: string; endAd: string }) => void;
 }
 
-export const NocPortalTabView: React.FC<NocPortalTabViewProps> = ({ company, fiscalYear }) => {
+export const NocPortalTabView: React.FC<NocPortalTabViewProps> = ({
+  company,
+  fiscalYear,
+  dateRange,
+  onDateRangeChange,
+}) => {
   const todayAd = getNepalTodayAdIso();
   const fyStartYear = parseFiscalYearStartBsYear(fiscalYear) || 2083;
-  const defaultStartAd = fyStartYear === 2083 ? '2026-07-17' : mapBsDateToAd(`${fyStartYear}.04.01`);
+  const defaultStartAd =
+    dateRange?.startAd ||
+    (fyStartYear === 2083 ? '2026-07-17' : mapBsDateToAd(`${fyStartYear}.04.01`));
   const defaultEndAd =
-    fyStartYear === 2083
+    dateRange?.endAd ||
+    (fyStartYear === 2083
       ? todayAd < '2027-07-16'
         ? todayAd
         : '2027-07-16'
-      : mapBsDateToAd(`${fyStartYear + 1}.03.32`);
+      : mapBsDateToAd(`${fyStartYear + 1}.03.32`));
 
   const [portalSubTab, setPortalSubTab] = useState<'sales_invoice' | 'party_ledger'>('sales_invoice');
   const [startAd, setStartAd] = useState<string>(defaultStartAd);
@@ -220,7 +230,13 @@ export const NocPortalTabView: React.FC<NocPortalTabViewProps> = ({ company, fis
               <input
                 type="date"
                 value={startAd}
-                onChange={(e) => setStartAd(e.target.value)}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setStartAd(next);
+                  if (onDateRangeChange && /^\d{4}-\d{2}-\d{2}$/.test(next)) {
+                    onDateRangeChange({ startAd: next, endAd: next > endAd ? next : endAd });
+                  }
+                }}
                 aria-label="From Date (AD)"
                 className="bg-transparent font-mono font-semibold text-slate-900 dark:text-white focus:outline-none text-xs"
               />
@@ -228,7 +244,13 @@ export const NocPortalTabView: React.FC<NocPortalTabViewProps> = ({ company, fis
               <input
                 type="date"
                 value={endAd}
-                onChange={(e) => setEndAd(e.target.value)}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setEndAd(next);
+                  if (onDateRangeChange && /^\d{4}-\d{2}-\d{2}$/.test(next)) {
+                    onDateRangeChange({ startAd: next < startAd ? next : startAd, endAd: next });
+                  }
+                }}
                 aria-label="To Date (AD)"
                 className="bg-transparent font-mono font-semibold text-slate-900 dark:text-white focus:outline-none text-xs"
               />
